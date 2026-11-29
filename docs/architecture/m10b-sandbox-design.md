@@ -352,15 +352,16 @@ Any access right not included in `handled_access_fs` is unrestricted by Landlock
 | Path | Allowed Rights | Explicitly Prohibited Rights | Purpose |
 | :--- | :--- | :--- | :--- |
 | **`/usr/bin/python3`** | `EXECUTE`, `READ_FILE` | All write, make, remove, refer, truncate | Canonical Python interpreter. |
-| **`/lib64/ld-linux*`** | `EXECUTE`, `READ_FILE` | All write, make, remove, refer, truncate | Dynamic linker. |
-| **`/lib`, `/lib64`, `/usr/lib`** | `READ_FILE`, `READ_DIR` | `EXECUTE`, all write, make, remove, refer | Shared libraries & Python stdlib. Execution of standalone binaries from `/lib` is denied. |
+| **`/lib64/ld-linux*`** | `EXECUTE`, `READ_FILE` | All write, make, remove, refer, truncate | Exact ELF `PT_INTERP` dynamic linker. |
+| **`/usr`, `/lib`, `/lib64`** | `READ_FILE`, `READ_DIR` | `EXECUTE`, all write, make, remove, refer | Read-only system runtime, shared libraries & Python stdlib. Execution of standalone binaries from `/usr`, `/lib`, or `/lib64` (except the interpreter and dynamic linker above) is denied. |
 | **`/app` (Worker Code)** | `READ_FILE`, `READ_DIR` | `EXECUTE`, all write, make, remove, refer | Application source tree. Strictly immutable. |
+| **`/proc` (Private Procfs)** | `READ_FILE`, `READ_DIR` | `EXECUTE`, all write, make, remove, refer | Process self-inspection (`subset=pid`, `MS_NODEV \| MS_NOSUID \| MS_NOEXEC`). Landlock does not restrict all special objects reachable through `/proc`; PID namespace isolation, descriptor hygiene, capability purging, and `PR_SET_DUMPABLE(0)` remain primary protections. |
 | **`/tmp` (Scratch)** | `READ_FILE`, `WRITE_FILE`, `READ_DIR`, `MAKE_REG`, `MAKE_DIR`, `REMOVE_FILE`, `REMOVE_DIR`, `TRUNCATE` | `EXECUTE`, `MAKE_CHAR`, `MAKE_BLOCK`, `MAKE_FIFO`, `MAKE_SOCK`, `MAKE_SYM`, `REFER` | Scratch storage. Execution of files created in `/tmp` is prohibited. |
-| **`/dev/null`, `/dev/zero`** | `READ_FILE`, `WRITE_FILE` | `EXECUTE`, all make, remove, refer | Standard I/O null/zero sinks. |
-| **`/dev/urandom`** | `READ_FILE` | `EXECUTE`, all write, make, remove, refer | Cryptographic entropy source. |
-| **`/proc/self/exe`** | `READ_FILE` | `EXECUTE`, all write, make, remove, refer | Binary path resolution. |
-| **`/proc/self/fd`** | `READ_DIR` | `EXECUTE`, all write, make, remove, refer | Descriptor inspection. |
+| **`/dev/null`** | `READ_FILE`, `WRITE_FILE`, `TRUNCATE` *(+ `IOCTL_DEV` on ABI $\ge 5$)* | `EXECUTE`, all make, remove, refer | Standard I/O null sink. |
+| **`/dev/zero`, `/dev/urandom`, `/dev/random`** | `READ_FILE` *(+ `IOCTL_DEV` on ABI $\ge 5$ on `/dev/zero`, `/dev/urandom`)* | `EXECUTE`, `WRITE_FILE`, all make, remove, refer | Read-only standard zero/entropy devices. |
 | **Network (TCP)** | *None (Empty ruleset)* | `BIND_TCP`, `CONNECT_TCP` | Worker is completely barred from TCP operations. |
+
+*Note on Controlled Test-Probe Mode*: Only when `aurora-worker-launcher` is invoked with `--test-probe-exe` (strictly restricted by CLI validation to the approved `aurora-dummy-probe` test binary) is `EXECUTE | READ_FILE` granted to `/probe_bin/probe_target`; this rule is never active in production mode.
 
 *Crucial Distinction*: `LANDLOCK_ACCESS_FS_EXECUTE` governs only file-based binary execution via `execve`/`execveat`. It does not restrict in-memory machine code execution (e.g. JIT buffers). In-memory execution is controlled via Seccomp Stage 2, `W^X` memory protections, and capability dropping.
 
@@ -692,7 +693,7 @@ This matrix maps the approved design to the ten formal requirements established 
 | Requirement Identifier & Title | Architectural Enforcement Mechanism | Verification Evidence |
 | :--- | :--- | :--- |
 | **SEC-REQ-01: Pre-Execution Confinement & Trusted Launcher** | Standalone native Rust launcher applies user/net/mount/PID namespaces, Landlock, and Seccomp Stage 1 before `execve()`. | Sync pipe Event 1 (`SANDBOX_READY`) written before `execve()`. |
-| **SEC-REQ-02: Filesystem Whitelisting & Partitioning** | `pivot_root` into private tmpfs root; read-only bind mounts (`/usr`, `/lib`, `/app`); 128M scratch tmpfs (`noexec`); Landlock ABI v4 ruleset; procfs `subset=pid`. | Writes outside `/tmp` fail with `EROFS`/`EACCES`; execution from `/tmp` fails with `EPERM`. Direct reads of `/proc/stat` return `ENOENT`. |
+| **SEC-REQ-02: Filesystem Whitelisting & Partitioning** | `pivot_root` into private tmpfs root; read-only bind mounts (`/usr`, `/lib`, `/lib64`, `/app`); 128M scratch tmpfs (`noexec`); Landlock ABI v4 ruleset (with v5/v6/v8 awareness); procfs `subset=pid`. | Writes outside `/tmp` fail with `EROFS`/`EACCES`; execution from `/tmp` fails with `EACCES`. Direct reads of `/proc/stat` return `ENOENT`. |
 | **SEC-REQ-03: Inherited Descriptor Hygiene & Leak Prevention** | `close_range(10, UINT_MAX, 0)` eliminates setup descriptors; staged closure of FDs 3, 4, 5, 6–9; FD 0 closed in launcher post-fork; FD 1 redirected to `/dev/null`; FD 2 redirected to bounded non-terminal pipe; `SCM_RIGHTS` blocked. | FD table verified across all 7 lifecycle phases; terminal `TIOCSTI` injection eliminated. |
 | **SEC-REQ-04: Network Disconnection by Default** | Private network namespace (`CLONE_NEWNET`) with loopback DOWN; Seccomp blocks `SYS_socket` and `SYS_socketpair`; Landlock restricts TCP bind/connect. | `socket(AF_INET, ...)` returns `EPERM`; network unreachable. |
 | **SEC-REQ-05: System Call Filtering (Seccomp-BPF)** | Two-stage Seccomp filter: Stage 1 blocks `clone3` (ENOSYS), enforces `CLONE_THREAD`, blocks `io_uring`; Stage 2 permanently seals `execve`/`execveat` with `TSYNC` post-bootstrap. | Audit architecture verified (`AUDIT_ARCH_X86_64`); x32 ABI rejected; `execve` triggers `SECCOMP_RET_KILL_PROCESS`. |

@@ -170,36 +170,50 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 1. Implement version-aware Landlock LSM ruleset enforcement:
    - Dynamic runtime probing via `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)`.
    - **Baseline (ABI v4)**: Minimum supported production baseline. Enforces complete ABI v4 rights: 15 filesystem access rights and 2 TCP network rights (`BIND_TCP`, `CONNECT_TCP`).
-   - **Scoped Binary Execution**: `LANDLOCK_ACCESS_FS_EXECUTE` is granted **strictly and exclusively** to `/usr/bin/python3` and the dynamic linker `/lib64/ld-linux*`. Execution from `/tmp`, `/dev`, or library directories is explicitly denied.
-   - **Read-Only Paths**: Granted to `/lib`, `/lib64`, `/usr/lib`, and `/app`.
-   - **Writable Paths**: Restricted strictly to `/tmp` (scratch) and `/dev/null`.
-   - **Read-Only Device Nodes**: Explicitly require Landlock to allow `LANDLOCK_ACCESS_FS_READ_FILE` while denying `LANDLOCK_ACCESS_FS_WRITE_FILE` on `/dev/zero`, `/dev/urandom`, and `/dev/random`.
-   - **ABI v5+ Awareness (`LANDLOCK_ACCESS_FS_IOCTL_DEV`)**: When ABI $\ge 5$ is detected, include device ioctl handling in `handled_access_fs`, restricting device ioctls strictly to approved standard devices (`/dev/null`, `/dev/zero`, `/dev/urandom`). On ABI v4, device ioctl safety is independently enforced by our minimal `/dev` tmpfs and Seccomp filtering.
-   - **ABI v6+ Awareness (Scoping Restrictions)**: When ABI $\ge 6$ is detected, apply `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` and `LANDLOCK_SCOPE_SIGNAL`. On ABI v4/v5, abstract UNIX sockets and cross-process signaling are independently blocked by our disconnected network namespace (`CLONE_NEWNET`) and private PID namespace (`CLONE_NEWPID`).
-   - **ABI v8+ Awareness (`LANDLOCK_RESTRICT_SELF_TSYNC`)**: Leverage thread synchronization flags if probed on Linux $\ge 7.0$.
+   - **Implemented ABI Scope (v4, v5, v6, v8)**:
+     - **ABI v4 (Mandatory Baseline)**: Enforces all 15 ABI v4 `handled_access_fs` rights and both `handled_access_net` TCP rights (`LANDLOCK_ACCESS_NET_BIND_TCP`, `LANDLOCK_ACCESS_NET_CONNECT_TCP`) with a 16-byte `landlock_ruleset_attr`.
+     - **ABI v5 (`LANDLOCK_ACCESS_FS_IOCTL_DEV`, `1 << 15`)**: When ABI $\ge 5$ is detected, include device ioctl handling in `handled_access_fs`, restricting device ioctls strictly to approved standard devices (`/dev/null`, `/dev/zero`, `/dev/urandom`). On ABI v4, device ioctl safety is independently enforced by the minimal `/dev` tmpfs (containing only `/dev/null`, `/dev/zero`, `/dev/urandom`, and `random -> urandom` with `MS_NOSUID | MS_NOEXEC`), `MS_NODEV` on `/`, `/usr`, `/app`, and `/tmp`, zero capabilities, and Seccomp Stage 1 filtering.
+     - **ABI v6 (Scoping Restrictions, 24-byte `landlock_ruleset_attr`)**: When ABI $\ge 6$ is detected, apply `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` (`1 << 0`) and `LANDLOCK_SCOPE_SIGNAL` (`1 << 1`) in `scoped`. On ABI v4/v5, abstract UNIX sockets and cross-process signaling are independently blocked by the disconnected network namespace (`CLONE_NEWNET`), private PID namespace (`CLONE_NEWPID`), capability purge, and Seccomp Stage 1 (`SYS_socket`, `SYS_socketpair`).
+     - **ABI 7 Assessment (Optional Logging Flags)**: ABI 7 introduced optional logging-control flags (`LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF`, `LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON`, `LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF`). These logging flags are **intentionally unused** in M10c Phase 2 (no logging features or unnecessary ABI-specific code are added); on ABI 7 kernels, Landlock continues to use the existing ABI 6 24-byte `landlock_ruleset_attr` structure and scoped restrictions.
+     - **ABI v8 (`LANDLOCK_RESTRICT_SELF_TSYNC`, `1 << 3`)**: When ABI $\ge 8$ is detected, optionally pass `LANDLOCK_RESTRICT_SELF_TSYNC` to `landlock_restrict_self()`. On ABI $< 8$, `flags = 0` is used and single-threaded confinement is guaranteed by asserting `Threads: 1` immediately prior to enforcement.
+     - **ABI 11 Assessment (`LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS`)**: ABI 11's `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS` flag is **not used** (and requires no ABI 11 implementation work) because Phase 1 (`caps::apply_security_locks()`) already sets `PR_SET_NO_NEW_PRIVS(1)` and verifies `PR_GET_NO_NEW_PRIVS == 1` prior to Landlock enforcement.
+     - **Out-of-Scope ABI Features (ABI 9, 10, 12)**: Landlock ABI 9, 10, and 12 features remain outside the current M10c Phase 2 implementation scope and are **not** claimed as enforced by Landlock. Uncovered attack surfaces are mitigated by compensating controls: Seccomp Stage 1 & 2 syscall filtering, private User/Net/Mount/PID namespaces, `pivot_root` with `subset=pid` procfs, zeroed capability sets, `NoNewPrivs`, and `PR_SET_DUMPABLE(0)`.
+   - **Scoped Binary Execution**: `LANDLOCK_ACCESS_FS_EXECUTE` (with `LANDLOCK_ACCESS_FS_READ_FILE`) is granted **strictly and exclusively** to the exact Python interpreter (`/usr/bin/python3`) and its exact ELF `PT_INTERP` dynamic linker (`/lib64/ld-linux*`, e.g., `/lib64/ld-linux-x86-64.so.2`). Execution from `/tmp`, `/dev`, `/app`, `/proc`, or arbitrary binaries/libraries under `/usr`, `/lib`, or `/lib64` is explicitly denied.
+   - **Conditional Test-Probe Execution (`--test-probe-exe` Only)**: In controlled test-probe mode only (`config.probe_exe.is_some()`), grant `LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE` on `/probe_bin/probe_target`, where CLI validation strictly restricts the target to the approved `aurora-dummy-probe` test executable. This rule must **never** be granted in normal production mode (`config.probe_exe.is_none()`).
+   - **Read-Only Runtime Paths**: `LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR` (without `EXECUTE` or write rights) granted to `/usr`, `/lib`, `/lib64`, and `/app`.
+   - **Private Procfs Rule (`/proc`)**: Grant `LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR` (explicitly no `WRITE_FILE` or `EXECUTE`) on `/proc`. `/proc` remains protected by `mount(..., "proc", MS_NODEV | MS_NOSUID | MS_NOEXEC, "subset=pid")` (hiding host telemetry such as `/proc/stat`, `/proc/meminfo`, and `/proc/cpuinfo`). **Known Limitation**: Landlock does not fully restrict all special objects or file operations reachable through `/proc`; primary protection against cross-process and procfs abuse relies on private PID namespace isolation (`CLONE_NEWPID`), `subset=pid`, inherited descriptor hygiene, capability purging, `NoNewPrivs`, and `PR_SET_DUMPABLE(0)`.
+   - **Writable Paths**: Restricted strictly to `/tmp` (scratch: `READ_FILE | WRITE_FILE | READ_DIR | MAKE_REG | MAKE_DIR | REMOVE_FILE | REMOVE_DIR | TRUNCATE`; no `EXECUTE`, `REFER`, device-node creation, socket/FIFO/symlink creation, or `IOCTL_DEV`) and `/dev/null` (`READ_FILE | WRITE_FILE | TRUNCATE`, plus `IOCTL_DEV` on ABI $\ge 5$).
+   - **Read-Only Device Nodes**: Explicitly require Landlock to allow `LANDLOCK_ACCESS_FS_READ_FILE` (plus `IOCTL_DEV` on ABI $\ge 5$) while denying `LANDLOCK_ACCESS_FS_WRITE_FILE` on `/dev/zero`, `/dev/urandom`, and `/dev/random`.
 2. Implement Seccomp Stage 1 BPF filter installed pre-exec in the worker child:
+   - **Installation Ordering & Single-Thread Invariant**: Assert single-threaded state (`Threads: 1` in `/proc/self/status`) immediately before kernel confinement. Install **Landlock first**, **Seccomp Stage 1 second** (after closing all Landlock temporary FDs), and invoke the initial **`execve()` last**. Stage 1 must preserve `SYS_seccomp` (`SECCOMP_SET_MODE_FILTER`) so Phase 4 (`aurora_seal`) can subsequently install the additional restrictive Seccomp Stage 2 filter.
+   - **Seccomp `TSYNC` Return Check**: Any `seccomp()` call using `SECCOMP_FILTER_FLAG_TSYNC` succeeds **only** when its return value is `0`; any nonzero return (including a positive thread ID) must be treated as a fatal failure.
+   - **Minimal BPF Builder Invariants**: Validate conditional jump 8-bit offsets (`jt`/`jf`) separately from `BPF_JA` 32-bit offsets (`k`), reject unresolved or out-of-bounds jump targets, enforce `<= BPF_MAXINSNS` (`4096`), and require explicit `BPF_RET` termination.
    - Verify audit architecture `arch == AUDIT_ARCH_X86_64` and unconditionally kill syscalls with `__X32_SYSCALL_BIT` set.
    - Intercept `SYS_clone3` and return `SECCOMP_RET_ERRNO(ENOSYS)` to force glibc fallback to classic `clone`.
-   - Filter `SYS_clone`: verify upper 32 bits are zero, enforce mandatory thread flags (`CLONE_THREAD | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_SYSVSEM`), reject prohibited flags (`~CLONE_ALLOWED_THREAD_MASK == 0`), require exit signal 0.
+   - Filter `SYS_clone`: enforce the complete four-part flag validation on `flags` (`args[0]`), triggering `SECCOMP_RET_KILL_PROCESS` on any violation:
+     1. **Upper 32 bits zero**: `(flags >> 32) == 0` (the high 32-bit word of `args[0]` must equal zero).
+     2. **Mandatory thread flags present**: `(flags & CLONE_MANDATORY_THREAD_FLAGS) == CLONE_MANDATORY_THREAD_FLAGS`, where `CLONE_MANDATORY_THREAD_FLAGS = CLONE_THREAD | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_SYSVSEM`.
+     3. **No disallowed flags**: `(flags & ~CLONE_ALLOWED_THREAD_MASK) == 0` must hold (i.e., if `(flags & ~CLONE_ALLOWED_THREAD_MASK) != 0`, trigger `SECCOMP_RET_KILL_PROCESS`), where `CLONE_ALLOWED_THREAD_MASK = CLONE_THREAD | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_DETACHED`. Keep `CLONE_CHILD_SETTID` outside `CLONE_ALLOWED_THREAD_MASK` for the currently targeted runtime (reconsider only if a supported runtime demonstrably requires it and dedicated tests justify the change).
+     4. **Exit-signal byte zero**: `(flags & 0xFF) == 0` (the low exit-signal byte must equal zero).
    - Deny process creation alternatives: explicitly block `SYS_fork` and `SYS_vfork` (`SECCOMP_RET_KILL_PROCESS`).
    - Deny namespace modification: explicitly block `SYS_unshare` and `SYS_setns` (`SECCOMP_RET_KILL_PROCESS`).
    - Deny `io_uring` syscalls (`SYS_io_uring_setup`, `SYS_io_uring_enter`, `SYS_io_uring_register`) with `EPERM`.
-   - Deny socket creation and socketpair (`SYS_socket`, `SYS_socketpair`, `connect`, `bind`, `listen`, `accept`).
-   - Deny message-based socket calls (`sendmsg`, `sendmmsg`, `recvmsg`, `recvmmsg`) to eliminate `SCM_RIGHTS` descriptor smuggling.
+   - Deny socket creation and socketpair (`SYS_socket`, `SYS_socketpair`, `SYS_connect`, `SYS_bind`, `SYS_listen`, `SYS_accept`, `SYS_accept4`).
+   - Deny message-based socket calls (`SYS_sendmsg`, `SYS_sendmmsg`, `SYS_recvmsg`, `SYS_recvmmsg`) to eliminate `SCM_RIGHTS` descriptor smuggling while preserving scalar stream I/O on the inherited IPC socketpair.
    - **Argument-Level `SYS_prctl` Filtering (Close Confinement-Modification Gaps)**:
      - The worker must **never** be permitted to weaken its security posture, clear parent-death containment, or re-enable dumpability.
-     - Intercept `SYS_prctl`:
+     - Intercept `SYS_prctl` with full 64-bit argument inspection (checking upper 32 bits of `option` and `arg2`):
        - If `option == PR_SET_PDEATHSIG` (1): trigger `SECCOMP_RET_KILL_PROCESS` (worker cannot disarm parent-death termination).
-       - If `option == PR_SET_DUMPABLE` (4): permit strictly when `arg2 == 0` (allowing Phase 4 bootstrap to re-lock non-dumpability post-exec); trigger `SECCOMP_RET_KILL_PROCESS` for any nonzero `arg2` (worker cannot enable memory dumping or ptrace attachment).
+       - If `option == PR_SET_DUMPABLE` (4): permit strictly when complete 64-bit `arg2 == 0` (allowing Phase 4 bootstrap to re-lock non-dumpability post-exec); trigger `SECCOMP_RET_KILL_PROCESS` for any nonzero `arg2` (worker cannot enable memory dumping or ptrace attachment).
        - If `option == PR_CAP_AMBIENT` (47): trigger `SECCOMP_RET_KILL_PROCESS`.
        - If `option == PR_GET_DUMPABLE` (3): permit read-only inspection (required for Phase 4 bootstrap verification).
        - Allow only genuinely necessary runtime options (e.g., `PR_SET_NAME` / `PR_GET_NAME` for thread naming). All unapproved options return `SECCOMP_RET_ERRNO(EPERM)`.
 3. Formulate the exact Seccomp Stage 2 specification and shared BPF filter program constants for consumption by Phase 4.
 
 ### 4.2 Exact Expected Deliverables
-- `crates/aurora-worker-launcher/src/landlock.rs`: Version-aware Landlock probing, ruleset construction, and enforcement across ABI v4 through v6+.
+- `crates/aurora-worker-launcher/src/landlock.rs`: Version-aware Landlock probing, ruleset construction, and enforcement across ABI v4, v5, v6, and v8.
 - `crates/aurora-worker-launcher/src/seccomp.rs`: Seccomp Stage 1 BPF filter generator and installer with strict prctl argument inspection (permitting `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE(0)`, killing nonzero `PR_SET_DUMPABLE` and `PR_SET_PDEATHSIG`), and namespace/fork denials.
-- `crates/aurora-worker-launcher/src/bpf.rs`: Minimal, robust raw BPF instruction builder.
+- `crates/aurora-worker-launcher/src/bpf.rs`: Minimal, robust raw BPF instruction builder with separate 8-bit conditional / 32-bit `BPF_JA` jump validation.
 - `crates/aurora-worker-launcher/tests/landlock_seccomp_tests.rs`: Comprehensive filter verification tests using controlled dummy probe processes.
 
 ### 4.3 Proposed Source Files
@@ -213,32 +227,49 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 - External: `libc = "0.2"`.
 
 ### 4.5 Security Invariants
-- Landlock ruleset applied sequentially before secondary threads exist.
-- Execution rights strictly limited to `/usr/bin/python3` and the dynamic linker; binary execution from `/tmp` denied.
+- Single-threaded state (`Threads: 1`) asserted immediately before confinement; Landlock installed first, Seccomp Stage 1 installed second, initial `execve()` executed last.
+- Execution rights strictly limited to `/usr/bin/python3` and its exact ELF `PT_INTERP` dynamic linker (plus `/probe_bin/probe_target` exclusively when `config.probe_exe.is_some()` for `aurora-dummy-probe`, never in production mode); binary execution from `/tmp` and non-approved paths denied (`EACCES`).
+- `/proc` Landlock rule limited to `READ_FILE | READ_DIR` with `subset=pid` and `MS_NODEV | MS_NOSUID | MS_NOEXEC`, supplemented by PID namespace isolation, descriptor hygiene, and `PR_SET_DUMPABLE(0)` for special procfs objects not covered by Landlock.
 - Architecture check enforces `AUDIT_ARCH_X86_64`; x32 ABI calls killed with `SECCOMP_RET_KILL_PROCESS`.
-- `SYS_clone3` returns `ENOSYS`; `SYS_clone` enforces `CLONE_THREAD` and allowed thread flag mask; `fork` and `vfork` are killed.
+- `SYS_clone3` returns `ENOSYS`; `SYS_clone` enforces upper-32-bit zeroing, mandatory `CLONE_THREAD` flags, `(flags & ~CLONE_ALLOWED_THREAD_MASK) == 0` (killing any `(flags & ~CLONE_ALLOWED_THREAD_MASK) != 0`, with `CLONE_CHILD_SETTID` excluded), and exit-signal byte `0`; `fork` and `vfork` are killed.
 - `unshare` and `setns` unconditionally trigger `KILL_PROCESS`.
-- `prctl(PR_SET_PDEATHSIG)` unconditionally triggers `KILL_PROCESS`; `prctl(PR_SET_DUMPABLE)` is permitted only when `arg2 == 0` and triggers `KILL_PROCESS` for any nonzero `arg2`.
+- `prctl(PR_SET_PDEATHSIG)` unconditionally triggers `KILL_PROCESS`; `prctl(PR_SET_DUMPABLE)` is permitted only when complete 64-bit `arg2 == 0` and triggers `KILL_PROCESS` for any nonzero `arg2`.
 - `prctl(PR_GET_DUMPABLE)` permitted for read-only post-exec verification.
-- Socket creation and descriptor passing (`SCM_RIGHTS`) unconditionally blocked.
+- Socket creation (`SYS_socket`, `SYS_socketpair`, `SYS_connect`, `SYS_bind`, `SYS_listen`, `SYS_accept`, `SYS_accept4`) and descriptor passing (`SCM_RIGHTS` via `sendmsg`/`sendmmsg`/`recvmsg`/`recvmmsg`) unconditionally blocked.
+- `seccomp(..., SECCOMP_FILTER_FLAG_TSYNC, ...)` must return `0`; any nonzero return is treated as failure.
 - Mandatory security controls fail closed in strict mode.
 
 ### 4.6 Tests and Verification
-- Controlled dummy probe tests in `landlock_seccomp_tests.rs`:
+- Controlled dummy probe tests in `landlock_seccomp_tests.rs` (and Phase 1 probe compatibility updates in `dummy_probe.rs`):
+  - Replace `std::process::Command` execution checks in `dummy_probe` (`probe_rootfs`) with direct `execve()` attempts where the expected outcome is denial (avoiding `fork`/`clone` triggers under Seccomp Stage 1).
+  - **Independent Network, Landlock TCP, and Seccomp Socket Verification Architecture** (preserving unconditional Landlock and Seccomp enforcement in all production builds):
+    - *Seccomp socket restrictions*: Update the normal `probe_network` test (running inside full launcher confinement) to expect `EPERM` from Seccomp when `socket(AF_INET, ...)` is attempted, and verify `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4`, and `sendmsg`/`recvmsg` return `EPERM`.
+    - *Landlock TCP restrictions*: Use a dedicated controlled subprocess test helper in `landlock_seccomp_tests.rs` that sets `PR_SET_NO_NEW_PRIVS(1)` and applies Landlock via `aurora_worker_launcher::landlock` **without** Seccomp Stage 1 (in a test netns with loopback UP or an isolated port), verifying `bind()` and `connect()` are denied by Landlock with `EACCES`.
+    - *Network namespace isolation (`CLONE_NEWNET`)*: Verify independently in a dedicated controlled test helper running without Seccomp only in that dedicated test child process (never creating any production Seccomp bypass):
+      1. Run in a separate controlled child process.
+      2. Create an unprivileged user namespace (`unshare_user_ns()`).
+      3. Configure UID/GID mappings, including writing `deny` to `setgroups` before writing `gid_map` (`configure_default_idmap()`).
+      4. Create the network namespace using `ns::unshare_net_ns()`.
+      5. Verify loopback (`lo`) exists and is DOWN, with no non-loopback interfaces.
+      6. Verify the expected lack of external network connectivity (`connect()` fails with `ENETUNREACH`).
   - Verify Landlock blocks file creation/write outside `/tmp` (`EROFS` or `EACCES`).
   - Verify Landlock allows `READ_FILE` while open-for-writing on `/dev/zero`, `/dev/urandom`, and `/dev/random` is denied (`EACCES`).
-  - Verify Landlock blocks binary execution from `/tmp` (`EPERM`).
-  - Verify `SYS_clone3` returns `ENOSYS` and `pthread_create` succeeds via `clone`.
-  - Verify calling `clone` without `CLONE_THREAD` or with `CLONE_NEW*` triggers `SECCOMP_RET_KILL_PROCESS`.
+  - Verify Landlock/`noexec` blocks binary execution from `/tmp` (`EACCES`), and independently verify Landlock `EXECUTE` denial on a non-approved binary outside `/tmp` (e.g., under `/usr`, where `noexec` is not set) returns `EACCES`.
+  - Verify `SYS_clone3` returns `ENOSYS` and valid thread creation (`pthread_create` via `clone` with `CLONE_MANDATORY_THREAD_FLAGS` and allowed thread flags, exit signal `0`) succeeds.
+  - Verify all four `SYS_clone` rejection conditions independently trigger `SECCOMP_RET_KILL_PROCESS`:
+    1. Upper 32 bits of `flags` nonzero (`(flags >> 32) != 0`).
+    2. Missing mandatory thread flag (e.g., `clone` without `CLONE_THREAD`, or missing `CLONE_VM`/`CLONE_FS`/`CLONE_FILES`/`CLONE_SIGHAND`/`CLONE_SYSVSEM`).
+    3. Disallowed flag set (`(flags & ~CLONE_ALLOWED_THREAD_MASK) != 0`, including `CLONE_NEW*`, `CLONE_VFORK`, `CLONE_PARENT`, and `CLONE_CHILD_SETTID`).
+    4. Exit-signal byte nonzero (`(flags & 0xFF) != 0`, e.g., `SIGCHLD`).
   - Verify calling `fork()` or `vfork()` triggers `SECCOMP_RET_KILL_PROCESS`.
   - Verify calling `unshare()` or `setns()` triggers `SECCOMP_RET_KILL_PROCESS`.
   - Verify calling `prctl(PR_SET_PDEATHSIG, 0)` triggers `SECCOMP_RET_KILL_PROCESS`.
-  - Verify calling `prctl(PR_SET_DUMPABLE, 0)` succeeds and calling `prctl(PR_SET_DUMPABLE, 1)` triggers `SECCOMP_RET_KILL_PROCESS`.
+  - Verify calling `prctl(PR_SET_DUMPABLE, 0)` succeeds and calling `prctl(PR_SET_DUMPABLE, 1)` (or nonzero upper bits) triggers `SECCOMP_RET_KILL_PROCESS`.
   - Verify calling `prctl(PR_GET_DUMPABLE)` succeeds and returns 0.
   - Verify calling `prctl(PR_SET_NAME, ...)` succeeds.
   - Verify x32 system call invocation triggers `SECCOMP_RET_KILL_PROCESS`.
-  - Verify `socket(AF_INET, ...)` returns `EPERM` or kills process.
-  - Verify `sendmsg()` returns `EPERM` or kills process.
+  - Verify `socket(AF_INET, ...)`, `accept`, `accept4`, and `sendmsg()` return `EPERM` (or kill process).
+  - Verify BPF builder validates 8-bit conditional jumps separately from 32-bit `BPF_JA` offsets and rejects unresolved or out-of-bounds targets.
 
 ### 4.7 Acceptance Criteria
 - Version-aware Landlock ruleset applies cleanly on host Linux 6.8 kernel (ABI v4).
@@ -447,7 +478,7 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 | Requirement | Implementation Enforcement | Phase |
 | :--- | :--- | :---: |
 | **SEC-REQ-01: Pre-Execution Confinement** | Standalone Rust launcher establishes namespaces, Landlock, and Seccomp Stage 1 before `execve()`. | Phase 1 & 2 |
-| **SEC-REQ-02: Filesystem Partitioning** | Private tmpfs root via `pivot_root`; read-only bind mounts (`/usr`, `/lib`, `/lib64`, `/app`); scratch `/tmp` (`noexec`); Landlock ABI v4 (with v5/v6 awareness); procfs `subset=pid`. | Phase 1 & 2 |
+| **SEC-REQ-02: Filesystem Partitioning** | Private tmpfs root via `pivot_root`; read-only bind mounts (`/usr`, `/lib`, `/lib64`, `/app`); scratch `/tmp` (`noexec`); Landlock ABI v4 (with v5/v6/v8 awareness; ABI 7 logging & ABI 11 `NO_NEW_PRIVS` unused; ABI 9/10/12 out of scope); procfs `subset=pid`. | Phase 1 & 2 |
 | **SEC-REQ-03: Inherited Descriptor Hygiene** | `close_range(10, UINT_MAX, 0)`; staged closure of FDs 3, 4, 5, 6–9; FD 0 closed in launcher post-fork; FD 2 non-terminal pipe; `SCM_RIGHTS` blocked. | Phase 1 & 3 |
 | **SEC-REQ-04: Network Disconnection** | Private network namespace (`CLONE_NEWNET`) where loopback `lo` exists in the DOWN state and no non-loopback interfaces exist; Seccomp blocks `SYS_socket` and `SYS_socketpair`; Landlock restricts TCP bind/connect. | Phase 1 & 2 |
 | **SEC-REQ-05: Syscall Filtering (Seccomp-BPF)** | Two-stage Seccomp: Stage 1 blocks `clone3` (ENOSYS), enforces `CLONE_THREAD`, blocks `fork`, `vfork`, `unshare`, `setns`, `io_uring`, and restricts `prctl` to an explicit allowlist (permits `PR_GET_DUMPABLE`, `PR_SET_DUMPABLE(0)`, and `PR_SET_NAME`/`PR_GET_NAME`; kills nonzero `PR_SET_DUMPABLE`, `PR_SET_PDEATHSIG`, and `PR_CAP_AMBIENT`; denies unapproved options with `EPERM`); Stage 2 permanently seals `execve`/`execveat` with `TSYNC`. | Phase 2 & 4 |
