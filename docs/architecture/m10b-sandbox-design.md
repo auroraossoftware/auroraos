@@ -248,7 +248,8 @@ Although the process acquires user-namespace-scoped capabilities upon `CLONE_NEW
 2. **Ambient Set Clear**: Call `prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)`.
 3. **Effective & Permitted Clear**: Call `capset()` with zeroed capability descriptors.
 4. **Permanent Privilege Lock (`NoNewPrivs`)**: Call `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`. This guarantees that neither the worker nor any child can acquire elevated privileges via SUID binaries or file capabilities.
-5. **Anti-Tracing (`PR_SET_DUMPABLE`)**: Call `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` to prevent same-UID external processes from attaching via `ptrace` or dumping process memory.
+5. **Anti-Tracing (`PR_SET_DUMPABLE`)**: Call `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` and verify `PR_GET_DUMPABLE == 0` to prevent same-UID external processes from attaching via `ptrace` or dumping process memory pre-exec.
+6. **Memory-Deny-Write-Execute (`PR_SET_MDWE`)**: Call `prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0, 0, 0)` (without `PR_MDWE_NO_INHERIT`) and immediately verify `PR_GET_MDWE == PR_MDWE_REFUSE_EXEC_GAIN` (`1`), failing closed if unsupported. MDWE persists across `execve()` to enforce `W^X` for anonymous mappings and `mprotect()` transitions.
 
 ---
 
@@ -363,7 +364,12 @@ Any access right not included in `handled_access_fs` is unrestricted by Landlock
 
 *Note on Controlled Test-Probe Mode*: Only when `aurora-worker-launcher` is invoked with `--test-probe-exe` (strictly restricted by CLI validation to the approved `aurora-dummy-probe` test binary) is `EXECUTE | READ_FILE` granted to `/probe_bin/probe_target`; this rule is never active in production mode.
 
-*Crucial Distinction*: `LANDLOCK_ACCESS_FS_EXECUTE` governs only file-based binary execution via `execve`/`execveat`. It does not restrict in-memory machine code execution (e.g. JIT buffers). In-memory execution is controlled via Seccomp Stage 2, `W^X` memory protections, and capability dropping.
+*Crucial Distinction*: `LANDLOCK_ACCESS_FS_EXECUTE` governs only file-based binary execution via `execve`/`execveat`. It does not restrict in-memory machine code execution (e.g. JIT buffers). In-memory execution is controlled via Seccomp Stage 2, pre-exec `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` `W^X` memory protections, mount `MS_NOEXEC`/read-only restrictions, and Seccomp Stage 1 prohibitions against alternative memory-alias, protection-key, and process-memory/tracing syscalls (`memfd_create`, `shmget`, `shmat`, `shmctl`, `pkey_mprotect`, `pkey_alloc`, `ptrace`, `process_vm_writev`, `process_vm_readv`, `userfaultfd`, `bpf`), because MDWE does not independently prevent creating separate writable and executable aliases on shared memory objects.
+
+Observed W^X boundary characteristics on the tested Linux 6.8 kernel (`x86_64`, Landlock ABI v4, PKU unsupported):
+- Landlock (`/proc` limited to `READ_FILE | READ_DIR`) denies writable opens (`O_RDWR`, `O_WRONLY`) of `/proc/self/mem` and `/proc/thread-self/mem` (`EACCES`), including during the post-exec `dumpable=1` window before Phase 4 re-locks `PR_SET_DUMPABLE(0)`.
+- `/dev/zero` was successfully mapped `PROT_READ | PROT_EXEC` on the tested Linux 6.8 host despite `/dev` carrying `MS_NOEXEC`; no mechanism to modify that mapping was demonstrated (`UFFDIO_COPY` and `UFFDIO_ZEROPAGE` failed with `EFAULT`, `MAP_SHARED` `UFFDIO_REGISTER` failed with `EPERM`), and Stage 1 explicitly denies `userfaultfd`, `process_vm_writev`, and `ptrace`.
+- Hardware/kernel PKU (`pkey_alloc`/`pkey_mprotect`) is unavailable on the tested host kernel; in sandbox confinement both syscalls are blocked with `EPERM` at Seccomp Stage 1.
 
 ---
 
@@ -374,7 +380,7 @@ To satisfy least-privilege execution, Seccomp filtering is divided into two dist
 ```mermaid
 flowchart LR
     subgraph Stage 1: Launcher Filter
-        A["Installed in Worker Child<br>prior to execve()"] --> B["Allows: Essential bootstrap,<br>Single execve, clone (threads),<br>mmap, brk, FD 0..3 I/O.<br>Blocks: clone3 (ENOSYS), socket,<br>io_uring, ptrace, bpf."]
+        A["Installed in Worker Child<br>prior to execve()"] --> B["Allows: Essential bootstrap,<br>Single execve, clone (threads),<br>mmap, brk, fcntl, FD 0..3 I/O,<br>seccomp(SET_MODE_FILTER, TSYNC).<br>Blocks: clone3 (ENOSYS), socket,<br>io_uring, memfd_create, shm*,<br>pkey_*, ptrace, process_vm_*,<br>userfaultfd, bpf."]
     end
 
     subgraph Stage 2: Python Bootstrap Seal
@@ -384,7 +390,7 @@ flowchart LR
     B --> C
 ```
 
-- **Stage 1 (Pre-Exec Launcher Filter)**: Installed in the worker child after forking and dropping capabilities, immediately before `execve()`. Allows memory management, threading, and a single `execve` to start Python.
+- **Stage 1 (Pre-Exec Launcher Filter)**: Installed in the worker child after dropping capabilities and applying `NoNewPrivs`, `PR_SET_DUMPABLE(0)`, `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)`, and Landlock, immediately before `execve()`. Allows memory management, `fcntl`, threading, a single `execve` to start Python, read-only `PR_GET_MDWE` (while denying `PR_SET_MDWE` with `EPERM`), and `SYS_seccomp` restricted strictly to `SECCOMP_SET_MODE_FILTER` with exact `SECCOMP_FILTER_FLAG_TSYNC` (rejecting `SPEC_ALLOW`, `NEW_LISTENER`, `LOG`, `TSYNC_ESRCH`, `WAIT_KILLABLE_RECV`, `0`, and unknown flags). Explicitly denies `SYS_ptrace`, `SYS_bpf`, `SYS_process_vm_writev`, `SYS_process_vm_readv`, and `SYS_userfaultfd` with `EPERM` without relying on host sysctls.
 - **Stage 2 (Post-Bootstrap Interpreter Seal)**: Applied by `aurora_seal` in `bootstrap.py` before any application or third-party code is imported. Permanently disables `SYS_execve` and `SYS_execveat`.
 
 ---
@@ -429,13 +435,17 @@ The x32 ABI (ILP32 on x86_64) shares the audit architecture identifier `AUDIT_AR
 1. `arch == AUDIT_ARCH_X86_64` $\to$ otherwise `SECCOMP_RET_KILL_PROCESS`.
 2. `(nr & 0x40000000) == 0` (`__X32_SYSCALL_BIT`) $\to$ otherwise `SECCOMP_RET_KILL_PROCESS`.
 
-### 12.2 Explicit Prohibitions: `io_uring`, `socketpair`, and `SCM_RIGHTS`
+### 12.2 Explicit Prohibitions: `io_uring`, `socketpair`, `SCM_RIGHTS`, `SYS_seccomp` Abuse, and W^X Alias Syscalls
 1. **`io_uring` Denial**:
    `SYS_io_uring_setup`, `SYS_io_uring_enter`, and `SYS_io_uring_register` are explicitly intercepted and return `SECCOMP_RET_ERRNO(EPERM)`.
 2. **`SYS_socketpair` Denial**:
    `SYS_socketpair` is **explicitly denied** in both Seccomp stages (returning `SECCOMP_RET_ERRNO(EPERM)` or `SECCOMP_RET_KILL_PROCESS`). The worker must use only the pre-existing socketpair established by `WorkerSupervisor`.
 3. **`SCM_RIGHTS` Prevention**:
    Ancillary file descriptor passing requires sending a `struct cmsghdr` via `sendmsg`, `sendmmsg`, `recvmsg`, or `recvmmsg`. These system calls are **completely denied**. Scalar stream syscalls (`read`, `write`, `sendto`, `recvfrom`) have no kernel mechanism to transmit control messages, making descriptor transfer structurally impossible.
+4. **Argument-Restricted `SYS_seccomp`**:
+   `SYS_seccomp` is restricted to `SECCOMP_SET_MODE_FILTER` (`args[0]`) with exact `SECCOMP_FILTER_FLAG_TSYNC` (`args[1]`). Nonzero upper 32 bits in either argument trigger `SECCOMP_RET_KILL_PROCESS`; all other operations or flag combinations (including `SECCOMP_FILTER_FLAG_SPEC_ALLOW`, `SECCOMP_FILTER_FLAG_NEW_LISTENER`, `SECCOMP_FILTER_FLAG_LOG`, `SECCOMP_FILTER_FLAG_TSYNC_ESRCH`, `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`, and `0`) return `SECCOMP_RET_ERRNO(EPERM)`.
+5. **Memory Alias, Protection-Key, and Introspection/Attack-Surface Denial (Supplementing MDWE)**:
+   Because `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` blocks executable anonymous mappings and non-exec-to-exec `mprotect()` transitions but does not independently prevent separate writable and executable aliases on shared memory objects, `SYS_memfd_create`, `SYS_shmget`, `SYS_shmat`, `SYS_shmctl`, `SYS_pkey_mprotect`, and `SYS_pkey_alloc` return `SECCOMP_RET_ERRNO(EPERM)`. To avoid relying on host sysctls (such as Yama `ptrace_scope`, `vm.unprivileged_userfaultfd`, or `kernel.unprivileged_bpf_disabled`) and eliminate unnecessary kernel attack surface (noting `userfaultfd(UFFD_USER_MODE_ONLY)` succeeded on the tested host before this restriction), Stage 1 also denies `SYS_ptrace`, `SYS_bpf`, `SYS_process_vm_writev`, `SYS_process_vm_readv`, and `SYS_userfaultfd` with `SECCOMP_RET_ERRNO(EPERM)`. `SYS_fcntl` remains allowed.
 
 ---
 
@@ -696,7 +706,7 @@ This matrix maps the approved design to the ten formal requirements established 
 | **SEC-REQ-02: Filesystem Whitelisting & Partitioning** | `pivot_root` into private tmpfs root; read-only bind mounts (`/usr`, `/lib`, `/lib64`, `/app`); 128M scratch tmpfs (`noexec`); Landlock ABI v4 ruleset (with v5/v6/v8 awareness); procfs `subset=pid`. | Writes outside `/tmp` fail with `EROFS`/`EACCES`; execution from `/tmp` fails with `EACCES`. Direct reads of `/proc/stat` return `ENOENT`. |
 | **SEC-REQ-03: Inherited Descriptor Hygiene & Leak Prevention** | `close_range(10, UINT_MAX, 0)` eliminates setup descriptors; staged closure of FDs 3, 4, 5, 6–9; FD 0 closed in launcher post-fork; FD 1 redirected to `/dev/null`; FD 2 redirected to bounded non-terminal pipe; `SCM_RIGHTS` blocked. | FD table verified across all 7 lifecycle phases; terminal `TIOCSTI` injection eliminated. |
 | **SEC-REQ-04: Network Disconnection by Default** | Private network namespace (`CLONE_NEWNET`) with loopback DOWN; Seccomp blocks `SYS_socket` and `SYS_socketpair`; Landlock restricts TCP bind/connect. | `socket(AF_INET, ...)` returns `EPERM`; network unreachable. |
-| **SEC-REQ-05: System Call Filtering (Seccomp-BPF)** | Two-stage Seccomp filter: Stage 1 blocks `clone3` (ENOSYS), enforces `CLONE_THREAD`, blocks `io_uring`; Stage 2 permanently seals `execve`/`execveat` with `TSYNC` post-bootstrap. | Audit architecture verified (`AUDIT_ARCH_X86_64`); x32 ABI rejected; `execve` triggers `SECCOMP_RET_KILL_PROCESS`. |
+| **SEC-REQ-05: System Call Filtering (Seccomp-BPF)** | Two-stage Seccomp + MDWE: Stage 1 blocks `clone3` (ENOSYS), enforces `CLONE_THREAD`, blocks `io_uring`, `memfd_create`, `shmget`, `shmat`, `shmctl`, `pkey_mprotect`, `pkey_alloc`, `ptrace`, `bpf`, `process_vm_writev`, `process_vm_readv`, and `userfaultfd`, restricts `SYS_seccomp` to `SECCOMP_SET_MODE_FILTER` + `SECCOMP_FILTER_FLAG_TSYNC` (while keeping `SYS_fcntl` allowed), and allows `PR_GET_MDWE` (`PR_SET_MDWE` denied); Stage 2 permanently seals `execve`/`execveat` with `TSYNC` post-bootstrap. | Audit architecture verified (`AUDIT_ARCH_X86_64`); x32 ABI rejected; `execve` triggers `SECCOMP_RET_KILL_PROCESS`; MDWE (`PR_GET_MDWE == 1`), `memfd_create`/`shm*`/`pkey_*`/`ptrace`/`bpf`/`process_vm_*`/`userfaultfd` `EPERM`, and `SYS_seccomp` flag restrictions verified. |
 | **SEC-REQ-06: Resource Limits & Cgroup v2 Control** | Systemd D-Bus transient scope attaches launcher before worker fork (`memory.max=512M`, `pids.max=32`, `cpu.max=100%`); fallback rlimits (`RLIMIT_CORE=0`, `RLIMIT_NOFILE=64`, `RLIMIT_FSIZE=100M`). | Memory exhaustion triggers clean cgroup OOM termination without affecting daemon. |
 | **SEC-REQ-07: Process Isolation & Non-Interference** | Private PID namespace (`CLONE_NEWPID`); private procfs (`subset=pid`); capability sets zeroed; `PR_SET_DUMPABLE(0)` prevents ptrace inspection; worker is PID 1 with explicit SIGTERM handler. | Worker sees only PID 1; host processes invisible; `PR_SET_DUMPABLE(0)` prevents memory dumping. |
 | **SEC-REQ-08: External Deterministic Sandbox Verification** | 4-event synchronization progression (Gate $\to$ Ready $\to$ Execve EOF $\to$ Boot Ack $\to$ Handshake); supervisor independently checks exit codes and cgroups. | Supervisor logs deterministic confirmation of each lifecycle event. |

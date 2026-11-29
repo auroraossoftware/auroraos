@@ -3,12 +3,15 @@
 //! Provides rootless Linux namespaces, UID/GID mapping, rootfs assembly,
 //! capability stripping, signalfd-based reaper proxy, and parent-death synchronization.
 
+pub mod bpf;
 pub mod caps;
 pub mod idmap;
+pub mod landlock;
 pub mod ns;
 pub mod pdeath;
 pub mod reaper;
 pub mod rootfs;
+pub mod seccomp;
 
 use std::fmt;
 

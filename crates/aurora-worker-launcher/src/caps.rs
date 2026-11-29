@@ -180,12 +180,19 @@ pub fn purge_all_capabilities(cap_last: u32) -> Result<(), LauncherError> {
     Ok(())
 }
 
-/// Applies privilege lock (`PR_SET_NO_NEW_PRIVS`) and disables memory dumpability (`PR_SET_DUMPABLE(0)`),
-/// immediately verifying both settings pre-exec.
+/// `prctl(2)` Memory-Deny-Write-Execute constants (`linux/prctl.h`, Linux 6.3+).
+pub const PR_SET_MDWE: libc::c_int = 65;
+pub const PR_GET_MDWE: libc::c_int = 66;
+pub const PR_MDWE_REFUSE_EXEC_GAIN: libc::c_ulong = 1;
+
+/// Applies privilege lock (`PR_SET_NO_NEW_PRIVS`), disables memory dumpability (`PR_SET_DUMPABLE(0)`),
+/// and enforces Memory-Deny-Write-Execute (`PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)`),
+/// immediately verifying all three settings pre-exec.
 ///
 /// Note: Under Linux `execve()`, executing a regular binary resets `mm->dumpable` to 1;
 /// therefore `PR_GET_DUMPABLE == 0` must be verified here pre-exec in Phase 1, and re-applied
-/// and re-verified post-exec in Phase 4 bootstrap.
+/// and re-verified post-exec in Phase 4 bootstrap. `PR_MDWE_REFUSE_EXEC_GAIN` (without
+/// `PR_MDWE_NO_INHERIT`) persists across `execve()`.
 pub fn apply_security_locks() -> Result<(), LauncherError> {
     // 1. Permanent privilege escalation block
     let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
@@ -215,6 +222,28 @@ pub fn apply_security_locks() -> Result<(), LauncherError> {
         )));
     }
 
+    // 3. Enforce W^X memory protection (persists across execve without PR_MDWE_NO_INHERIT)
+    let ret = unsafe { libc::prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0, 0, 0) };
+    if ret != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::Os(
+            "prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN)",
+            errno,
+        ));
+    }
+
+    let mdwe = unsafe { libc::prctl(PR_GET_MDWE, 0, 0, 0, 0) };
+    if mdwe < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::Os("prctl(PR_GET_MDWE)", errno));
+    }
+    if mdwe != PR_MDWE_REFUSE_EXEC_GAIN as libc::c_int {
+        return Err(LauncherError::SecurityLock(format!(
+            "PR_GET_MDWE returned {mdwe} after PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN), expected {}",
+            PR_MDWE_REFUSE_EXEC_GAIN
+        )));
+    }
+
     Ok(())
 }
 
@@ -224,6 +253,9 @@ mod tests {
 
     #[test]
     fn test_pre_exec_security_locks_verified_in_forked_child() {
+        let parent_mdwe_before = unsafe { libc::prctl(PR_GET_MDWE, 0, 0, 0, 0) };
+        assert!(parent_mdwe_before >= 0, "PR_GET_MDWE failed in parent");
+
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
@@ -233,16 +265,36 @@ mod tests {
             }
             let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
             let nnp = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
-            if dumpable == 0 && nnp == 1 {
-                unsafe { libc::_exit(0) };
+            let mdwe = unsafe { libc::prctl(PR_GET_MDWE, 0, 0, 0, 0) };
+            if dumpable != 0 || nnp != 1 || mdwe != PR_MDWE_REFUSE_EXEC_GAIN as libc::c_int {
+                unsafe { libc::_exit(2) };
             }
-            unsafe { libc::_exit(2) };
+
+            // Confirm MDWE blocks anonymous RWX mmap in the child
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr != libc::MAP_FAILED {
+                unsafe { libc::_exit(3) };
+            }
+            unsafe { libc::_exit(0) };
         } else {
             let mut status: libc::c_int = 0;
             let res = unsafe { libc::waitpid(pid, &mut status, 0) };
             assert_eq!(res, pid);
             assert!(libc::WIFEXITED(status));
             assert_eq!(libc::WEXITSTATUS(status), 0);
+
+            // Parent / supervisor MDWE state must remain untouched
+            let parent_mdwe_after = unsafe { libc::prctl(PR_GET_MDWE, 0, 0, 0, 0) };
+            assert_eq!(parent_mdwe_after, parent_mdwe_before);
         }
     }
 }

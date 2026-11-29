@@ -1,20 +1,26 @@
-//! Controlled dummy probe binary for verifying Phase 1 launcher isolation invariants.
+//! Controlled dummy probe binary for verifying Phase 1 & Phase 2 launcher isolation invariants.
 
+use aurora_worker_launcher::bpf::BpfBuilder;
+use aurora_worker_launcher::caps::{PR_GET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, PR_SET_MDWE};
+use aurora_worker_launcher::seccomp::{
+    AUDIT_ARCH_X86_64, CLONE_ALLOWED_THREAD_MASK, PR_CAP_AMBIENT, PR_GET_DUMPABLE, PR_GET_NAME,
+    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_PDEATHSIG, SECCOMP_DATA_ARCH_OFFSET,
+    SECCOMP_DATA_NR_OFFSET, SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_SET_MODE_FILTER, X32_SYSCALL_BIT,
+};
 use std::env;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{self, Command};
+use std::process;
 use std::thread;
 use std::time::Duration;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aurora-dummy-probe <probe_name>");
+        eprintln!("Usage: aurora-dummy-probe <probe_name> [arg]");
         process::exit(1);
     }
 
@@ -31,6 +37,23 @@ fn main() {
         "network" => probe_network(),
         "sigterm" => probe_sigterm(),
         "sleep-forever" => probe_sleep_forever(),
+        "landlock-fs" => probe_landlock_fs(),
+        "seccomp-clone-ok" => probe_seccomp_clone_ok(),
+        "seccomp-clone-kill" => {
+            let mode = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            probe_seccomp_clone_kill(mode);
+        }
+        "seccomp-kill" => {
+            let mode = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            probe_seccomp_kill(mode);
+        }
+        "seccomp-eperm" => probe_seccomp_eperm(),
+        "seccomp-audit-eperm" => probe_seccomp_audit_eperm(),
+        "seccomp-prctl-ok" => probe_seccomp_prctl_ok(),
+        "seccomp-ipc-compat" => probe_seccomp_ipc_compat(),
+        "seccomp-stage2-stack" => probe_seccomp_stage2_stack(),
+        "mdwe-wx" => probe_mdwe_wx(),
+        "python-exec-check" => probe_python_exec_check(),
         other => {
             eprintln!("Unknown probe: {other}");
             process::exit(2);
@@ -291,7 +314,8 @@ fn probe_rootfs() {
         }
     }
 
-    // 3. Verify /tmp is writable, but execution from /tmp is denied (EACCES via noexec)
+    // 3. Verify /tmp is writable, but execution from /tmp is denied (EACCES via noexec + Landlock)
+    // Uses direct execve() without fork/clone so Seccomp Stage 1 process-creation kills are not triggered.
     let tmp_exec_path = "/tmp/probe_noexec_test";
     {
         let mut f = fs::File::create(tmp_exec_path).expect("Failed to write to /tmp");
@@ -301,19 +325,17 @@ fn probe_rootfs() {
     fs::set_permissions(tmp_exec_path, fs::Permissions::from_mode(0o755))
         .expect("Failed to chmod /tmp/probe_noexec_test");
 
-    match Command::new(tmp_exec_path).status() {
-        Ok(s) => {
-            let _ = fs::remove_file(tmp_exec_path);
-            eprintln!("PROBE_ROOTFS_FAIL: execution from /tmp unexpectedly succeeded: {s}");
-            process::exit(1);
-        }
-        Err(e) => {
-            let _ = fs::remove_file(tmp_exec_path);
-            if e.raw_os_error() != Some(libc::EACCES) {
-                eprintln!("PROBE_ROOTFS_FAIL: expected EACCES executing from /tmp, got {e:?}");
-                process::exit(1);
-            }
-        }
+    let tmp_exec_c = CString::new(tmp_exec_path).unwrap();
+    let argv = [tmp_exec_c.as_ptr(), std::ptr::null()];
+    let envp = [std::ptr::null()];
+    unsafe { libc::execve(tmp_exec_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    let exec_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let _ = fs::remove_file(tmp_exec_path);
+    if exec_errno != libc::EACCES {
+        eprintln!(
+            "PROBE_ROOTFS_FAIL: expected EACCES from direct execve(/tmp), got errno {exec_errno}"
+        );
+        process::exit(1);
     }
 
     // 4. Verify host paths are inaccessible (ENOENT)
@@ -558,84 +580,45 @@ fn probe_devices() {
     process::exit(0);
 }
 
-/// Verifies network namespace: loopback `lo` exists but is DOWN, zero non-loopback interfaces,
-/// and no usable connectivity (`ENETUNREACH`).
+/// Verifies Seccomp Stage 1 socket blocking under full launcher confinement (`EPERM`).
+/// Independent `CLONE_NEWNET` (`lo` DOWN, `ENETUNREACH`) and Landlock TCP (`EACCES`) are tested
+/// in dedicated isolated test helpers in `landlock_seccomp_tests.rs`.
 fn probe_network() {
-    // 1. Inspect interfaces via standard POSIX libc::if_nameindex()
-    let mut ifaces = Vec::new();
-    unsafe {
-        let idx_ptr = libc::if_nameindex();
-        if idx_ptr.is_null() {
-            eprintln!("PROBE_NETWORK_FAIL: if_nameindex() returned null");
+    for (label, domain, ty) in [
+        ("AF_INET/SOCK_DGRAM", libc::AF_INET, libc::SOCK_DGRAM),
+        ("AF_INET/SOCK_STREAM", libc::AF_INET, libc::SOCK_STREAM),
+        ("AF_INET6/SOCK_STREAM", libc::AF_INET6, libc::SOCK_STREAM),
+    ] {
+        let fd = unsafe { libc::socket(domain, ty, 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            eprintln!("PROBE_NETWORK_FAIL: socket({label}) unexpectedly succeeded");
             process::exit(1);
         }
-        let mut curr = idx_ptr;
-        while (*curr).if_index != 0 {
-            if let Ok(name) = std::ffi::CStr::from_ptr((*curr).if_name).to_str() {
-                ifaces.push(name.to_string());
-            }
-            curr = curr.add(1);
+        if errno != libc::EPERM {
+            eprintln!("PROBE_NETWORK_FAIL: expected EPERM from socket({label}), got errno {errno}");
+            process::exit(1);
         }
-        libc::if_freenameindex(idx_ptr);
     }
 
-    // Must have only "lo", no non-loopback interfaces
-    if ifaces.len() != 1 || ifaces[0] != "lo" {
-        eprintln!("PROBE_NETWORK_FAIL: unexpected interfaces via if_nameindex: {ifaces:?}");
+    let mut sv = [-1; 2];
+    let ret = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+    let sp_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if ret == 0 {
+        unsafe {
+            libc::close(sv[0]);
+            libc::close(sv[1]);
+        }
+        eprintln!("PROBE_NETWORK_FAIL: socketpair(AF_UNIX) unexpectedly succeeded");
+        process::exit(1);
+    }
+    if sp_errno != libc::EPERM {
+        eprintln!("PROBE_NETWORK_FAIL: expected EPERM from socketpair, got errno {sp_errno}");
         process::exit(1);
     }
 
-    // 2. Verify loopback 'lo' is DOWN using SIOCGIFFLAGS (fail on any socket/ioctl error)
-    unsafe {
-        let sock = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
-        if sock < 0 {
-            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            eprintln!("PROBE_NETWORK_FAIL: socket(AF_INET, SOCK_DGRAM) failed: errno {errno}");
-            process::exit(1);
-        }
-        let mut ifr: libc::ifreq = std::mem::zeroed();
-        let lo_bytes = b"lo\0";
-        std::ptr::copy_nonoverlapping(
-            lo_bytes.as_ptr() as *const libc::c_char,
-            ifr.ifr_name.as_mut_ptr(),
-            lo_bytes.len(),
-        );
-        let ret = libc::ioctl(sock, libc::SIOCGIFFLAGS, &mut ifr);
-        let ioctl_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        libc::close(sock);
-        if ret != 0 {
-            eprintln!("PROBE_NETWORK_FAIL: ioctl(SIOCGIFFLAGS) failed: errno {ioctl_errno}");
-            process::exit(1);
-        }
-        let flags = ifr.ifr_ifru.ifru_flags;
-        let is_up = (flags & libc::IFF_UP as libc::c_short) != 0;
-        if is_up {
-            eprintln!("PROBE_NETWORK_FAIL: loopback 'lo' is UP (flags: 0x{flags:x})");
-            process::exit(1);
-        }
-    }
-
-    // 3. Verify socket connections fail with ENETUNREACH
-    for addr in &["127.0.0.1:80", "192.0.2.1:80"] {
-        match TcpStream::connect(addr) {
-            Ok(_) => {
-                eprintln!("PROBE_NETWORK_FAIL: unexpected network connectivity to {addr}");
-                process::exit(1);
-            }
-            Err(e) => {
-                if e.raw_os_error() != Some(libc::ENETUNREACH)
-                    && e.kind() != ErrorKind::NetworkUnreachable
-                {
-                    eprintln!(
-                        "PROBE_NETWORK_FAIL: expected ENETUNREACH connecting to {addr}, got {e:?}"
-                    );
-                    process::exit(1);
-                }
-            }
-        }
-    }
-
-    println!("PROBE_NETWORK_OK: lo is DOWN, zero non-loopback interfaces, ENETUNREACH enforced");
+    println!("PROBE_NETWORK_OK: socket and socketpair blocked with EPERM under Seccomp Stage 1");
     process::exit(0);
 }
 
@@ -663,4 +646,955 @@ fn probe_sleep_forever() {
     loop {
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Verifies Landlock filesystem read/write/device/execution rules inside the confined sandbox.
+fn probe_landlock_fs() {
+    // 1. Read access succeeds on required runtime files and directories
+    for file_path in [
+        "/usr/bin/python3",
+        "/lib64/ld-linux-x86-64.so.2",
+        "/proc/self/status",
+        "/dev/zero",
+        "/dev/urandom",
+        "/dev/random",
+    ] {
+        let mut f = fs::File::open(file_path).unwrap_or_else(|e| {
+            eprintln!("PROBE_LANDLOCK_FAIL: read open failed on {file_path}: {e}");
+            process::exit(1);
+        });
+        let mut buf = [0u8; 4];
+        f.read_exact(&mut buf).unwrap_or_else(|e| {
+            eprintln!("PROBE_LANDLOCK_FAIL: read failed on {file_path}: {e}");
+            process::exit(1);
+        });
+    }
+
+    for dir_path in ["/usr", "/lib", "/lib64", "/app", "/proc"] {
+        if let Err(e) = fs::read_dir(dir_path) {
+            eprintln!("PROBE_LANDLOCK_FAIL: read_dir failed on {dir_path}: {e}");
+            process::exit(1);
+        }
+    }
+
+    // 2. Writes denied outside /tmp (and at root "/")
+    for ro_target in [
+        "/root_write_deny",
+        "/usr/landlock_deny",
+        "/app/landlock_deny",
+        "/dev/landlock_deny",
+    ] {
+        match OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(ro_target)
+        {
+            Ok(_) => {
+                let _ = fs::remove_file(ro_target);
+                eprintln!("PROBE_LANDLOCK_FAIL: write unexpectedly succeeded on {ro_target}");
+                process::exit(1);
+            }
+            Err(e) => {
+                let raw = e.raw_os_error();
+                if raw != Some(libc::EACCES) && raw != Some(libc::EROFS) {
+                    eprintln!(
+                        "PROBE_LANDLOCK_FAIL: expected EACCES/EROFS on {ro_target}, got {e:?}"
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+    }
+
+    // 3. O_WRONLY on /dev/zero, /dev/urandom, /dev/random must fail with EACCES (Landlock WRITE_FILE denial)
+    for ro_dev in ["/dev/zero", "/dev/urandom", "/dev/random"] {
+        let c = CString::new(ro_dev).unwrap();
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_WRONLY) };
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            eprintln!("PROBE_LANDLOCK_FAIL: O_WRONLY unexpectedly succeeded on {ro_dev}");
+            process::exit(1);
+        }
+        if errno != libc::EACCES {
+            eprintln!(
+                "PROBE_LANDLOCK_FAIL: expected EACCES for O_WRONLY on {ro_dev}, got errno {errno}"
+            );
+            process::exit(1);
+        }
+    }
+
+    // 4. /dev/null supports O_WRONLY | O_TRUNC and writing
+    {
+        let mut null_f = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open("/dev/null")
+            .unwrap_or_else(|e| {
+                eprintln!("PROBE_LANDLOCK_FAIL: open /dev/null O_WRONLY|O_TRUNC failed: {e}");
+                process::exit(1);
+            });
+        null_f.write_all(b"ok").unwrap_or_else(|e| {
+            eprintln!("PROBE_LANDLOCK_FAIL: write /dev/null failed: {e}");
+            process::exit(1);
+        });
+    }
+
+    // 5. /tmp allows create/write/truncate/mkdir/remove, denies symlink/FIFO/mknod (EACCES)
+    {
+        let f_path = "/tmp/ll_scratch.txt";
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(f_path)
+            .unwrap_or_else(|e| {
+                eprintln!("PROBE_LANDLOCK_FAIL: create in /tmp failed: {e}");
+                process::exit(1);
+            });
+        f.write_all(b"scratch-data").unwrap();
+        f.set_len(7).unwrap();
+        drop(f);
+        fs::remove_file(f_path).unwrap();
+
+        let sub_dir = "/tmp/ll_sub";
+        fs::create_dir(sub_dir).unwrap();
+        fs::remove_dir(sub_dir).unwrap();
+
+        // MAKE_SYM must be denied by Landlock (EACCES)
+        if let Ok(()) = std::os::unix::fs::symlink("/tmp", "/tmp/ll_sym") {
+            let _ = fs::remove_file("/tmp/ll_sym");
+            eprintln!("PROBE_LANDLOCK_FAIL: symlink in /tmp unexpectedly succeeded");
+            process::exit(1);
+        }
+    }
+
+    // 6. Direct execve denial from /tmp (EACCES) AND independent Landlock EXECUTE denial on /usr/bin/*
+    let tmp_bin = "/tmp/ll_exec_deny";
+    fs::write(tmp_bin, b"#!/bin/sh\necho x\n").unwrap();
+    fs::set_permissions(tmp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp_c = CString::new(tmp_bin).unwrap();
+    let argv_tmp = [tmp_c.as_ptr(), std::ptr::null()];
+    let envp = [std::ptr::null()];
+    unsafe { libc::execve(tmp_c.as_ptr(), argv_tmp.as_ptr(), envp.as_ptr()) };
+    let tmp_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let _ = fs::remove_file(tmp_bin);
+    if tmp_errno != libc::EACCES {
+        eprintln!("PROBE_LANDLOCK_FAIL: expected EACCES executing /tmp binary, got {tmp_errno}");
+        process::exit(1);
+    }
+
+    // Find an unapproved executable under /usr/bin (mounted WITHOUT noexec!) to prove Landlock EXECUTE denial
+    let mut non_approved_usr_bin = None;
+    for candidate in [
+        "/usr/bin/env",
+        "/usr/bin/true",
+        "/usr/bin/sh",
+        "/usr/bin/ls",
+    ] {
+        if Path::new(candidate).exists() {
+            non_approved_usr_bin = Some(candidate);
+            break;
+        }
+    }
+    let usr_bin = non_approved_usr_bin.unwrap_or_else(|| {
+        eprintln!("PROBE_LANDLOCK_FAIL: no standard /usr/bin test executable found");
+        process::exit(1);
+    });
+    let usr_c = CString::new(usr_bin).unwrap();
+    let argv_usr = [usr_c.as_ptr(), std::ptr::null()];
+    unsafe { libc::execve(usr_c.as_ptr(), argv_usr.as_ptr(), envp.as_ptr()) };
+    let usr_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if usr_errno != libc::EACCES {
+        eprintln!(
+            "PROBE_LANDLOCK_FAIL: expected EACCES from Landlock EXECUTE denial on {usr_bin}, got errno {usr_errno}"
+        );
+        process::exit(1);
+    }
+
+    println!("PROBE_LANDLOCK_FS_OK: read/write/device/tmp/execve rules enforced");
+    process::exit(0);
+}
+
+/// Verifies `SYS_clone3` returns `ENOSYS` and `pthread_create` (`std::thread::spawn`) succeeds.
+fn probe_seccomp_clone_ok() {
+    let mut fake_args = [0u64; 11];
+    let ret = unsafe { libc::syscall(libc::SYS_clone3, fake_args.as_mut_ptr(), 88usize) };
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if ret != -1 || errno != libc::ENOSYS {
+        eprintln!("PROBE_CLONE_OK_FAIL: expected clone3=-1/ENOSYS, got ret={ret}, errno={errno}");
+        process::exit(1);
+    }
+
+    let handle = thread::Builder::new()
+        .name("probe-worker".to_string())
+        .spawn(|| 42u32)
+        .unwrap_or_else(|e| {
+            eprintln!("PROBE_CLONE_OK_FAIL: thread spawn failed: {e}");
+            process::exit(1);
+        });
+    let val = handle.join().unwrap_or_else(|_| {
+        eprintln!("PROBE_CLONE_OK_FAIL: thread join panicked");
+        process::exit(1);
+    });
+    if val != 42 {
+        eprintln!("PROBE_CLONE_OK_FAIL: unexpected thread return {val}");
+        process::exit(1);
+    }
+
+    println!("PROBE_SECCOMP_CLONE_OK: clone3->ENOSYS and pthread_create succeeded");
+    process::exit(0);
+}
+
+/// Triggers each of the four `SYS_clone` rejection conditions (expected to die with SIGSYS).
+fn probe_seccomp_clone_kill(mode: &str) {
+    let valid_flags: u64 = (libc::CLONE_VM
+        | libc::CLONE_FS
+        | libc::CLONE_FILES
+        | libc::CLONE_SIGHAND
+        | libc::CLONE_THREAD
+        | libc::CLONE_SYSVSEM
+        | libc::CLONE_SETTLS
+        | libc::CLONE_PARENT_SETTID
+        | libc::CLONE_CHILD_CLEARTID) as u64;
+
+    let bad_flags: u64 = match mode {
+        "upper-bits" => valid_flags | (1u64 << 32),
+        "missing-thread" => valid_flags & !(libc::CLONE_THREAD as u64),
+        "missing-vm" => valid_flags & !(libc::CLONE_VM as u64),
+        "disallowed-userns" => valid_flags | (libc::CLONE_NEWUSER as u64),
+        "disallowed-child-settid" => {
+            const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+            assert_eq!(CLONE_ALLOWED_THREAD_MASK as u64 & CLONE_CHILD_SETTID, 0);
+            valid_flags | CLONE_CHILD_SETTID
+        }
+        "exit-signal" => valid_flags | (libc::SIGCHLD as u64),
+        other => {
+            eprintln!("Unknown seccomp-clone-kill mode: {other}");
+            process::exit(2);
+        }
+    };
+
+    // Invoke raw SYS_clone with invalid flags (must be killed by SECCOMP_RET_KILL_PROCESS)
+    unsafe {
+        libc::syscall(libc::SYS_clone, bad_flags, 0usize, 0usize, 0usize, 0usize);
+    }
+    eprintln!("PROBE_CLONE_KILL_FAIL: SYS_clone({mode}) survived unexpectedly!");
+    process::exit(1);
+}
+
+/// Triggers fatal Seccomp kills for forbidden syscalls and forbidden `prctl` variants.
+fn probe_seccomp_kill(mode: &str) {
+    unsafe {
+        match mode {
+            "fork" => {
+                libc::syscall(libc::SYS_fork);
+            }
+            "vfork" => {
+                libc::syscall(libc::SYS_vfork);
+            }
+            "unshare" => {
+                libc::unshare(libc::CLONE_NEWUSER);
+            }
+            "setns" => {
+                libc::syscall(libc::SYS_setns, -1, 0);
+            }
+            "x32" => {
+                libc::syscall(
+                    (X32_SYSCALL_BIT as libc::c_long) | libc::SYS_getpid,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            "prctl-pdeathsig" => {
+                libc::syscall(
+                    libc::SYS_prctl,
+                    PR_SET_PDEATHSIG as libc::c_long,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            "prctl-pdeathsig-upper" => {
+                libc::syscall(
+                    libc::SYS_prctl,
+                    ((1u64 << 32) | (PR_SET_PDEATHSIG as u64)) as libc::c_long,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            "prctl-cap-ambient" => {
+                libc::syscall(
+                    libc::SYS_prctl,
+                    PR_CAP_AMBIENT as libc::c_long,
+                    libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_long,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            "prctl-dumpable-1" => {
+                libc::syscall(libc::SYS_prctl, PR_SET_DUMPABLE as libc::c_long, 1, 0, 0, 0);
+            }
+            "prctl-dumpable-upper" => {
+                libc::syscall(
+                    libc::SYS_prctl,
+                    PR_SET_DUMPABLE as libc::c_long,
+                    (1u64 << 32) as libc::c_long,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            "prctl-mdwe-get-upper" => {
+                libc::syscall(
+                    libc::SYS_prctl,
+                    ((1u64 << 32) | (PR_GET_MDWE as u64)) as libc::c_long,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            "prctl-mdwe-set-upper" => {
+                libc::syscall(
+                    libc::SYS_prctl,
+                    ((1u64 << 32) | (PR_SET_MDWE as u64)) as libc::c_long,
+                    PR_MDWE_REFUSE_EXEC_GAIN as libc::c_long,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            "seccomp-op-upper" => {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    ((1u64 << 32) | (SECCOMP_SET_MODE_FILTER as u64)) as libc::c_long,
+                    SECCOMP_FILTER_FLAG_TSYNC as libc::c_long,
+                    0usize,
+                );
+            }
+            "seccomp-flags-upper" => {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    SECCOMP_SET_MODE_FILTER as libc::c_long,
+                    ((1u64 << 32) | (SECCOMP_FILTER_FLAG_TSYNC as u64)) as libc::c_long,
+                    0usize,
+                );
+            }
+            other => {
+                eprintln!("Unknown seccomp-kill mode: {other}");
+                process::exit(2);
+            }
+        }
+    }
+    eprintln!("PROBE_SECCOMP_KILL_FAIL: mode '{mode}' survived unexpectedly!");
+    process::exit(1);
+}
+
+/// Verifies all `EPERM` denials (sockets, accept/accept4, msg passing, io_uring, unapproved prctl).
+fn probe_seccomp_eperm() {
+    let check_eperm = |name: &str, ret: libc::c_long| {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if ret != -1 || errno != libc::EPERM {
+            eprintln!(
+                "PROBE_EPERM_FAIL: {name} returned ret={ret}, errno={errno} (expected -1/EPERM)"
+            );
+            process::exit(1);
+        }
+    };
+
+    unsafe {
+        check_eperm(
+            "socket",
+            libc::syscall(libc::SYS_socket, libc::AF_INET, libc::SOCK_STREAM, 0),
+        );
+        let mut sv = [-1; 2];
+        check_eperm(
+            "socketpair",
+            libc::syscall(
+                libc::SYS_socketpair,
+                libc::AF_UNIX,
+                libc::SOCK_STREAM,
+                0,
+                sv.as_mut_ptr(),
+            ),
+        );
+        check_eperm("connect", libc::syscall(libc::SYS_connect, 0, 0, 0));
+        check_eperm("bind", libc::syscall(libc::SYS_bind, 0, 0, 0));
+        check_eperm("listen", libc::syscall(libc::SYS_listen, 0, 1));
+        check_eperm("accept", libc::syscall(libc::SYS_accept, 0, 0, 0));
+        check_eperm("accept4", libc::syscall(libc::SYS_accept4, 0, 0, 0, 0));
+        check_eperm("sendmsg", libc::syscall(libc::SYS_sendmsg, 0, 0, 0));
+        check_eperm("sendmmsg", libc::syscall(libc::SYS_sendmmsg, 0, 0, 0, 0));
+        check_eperm("recvmsg", libc::syscall(libc::SYS_recvmsg, 0, 0, 0));
+        check_eperm("recvmmsg", libc::syscall(libc::SYS_recvmmsg, 0, 0, 0, 0, 0));
+        check_eperm(
+            "io_uring_setup",
+            libc::syscall(libc::SYS_io_uring_setup, 8, 0),
+        );
+        check_eperm(
+            "io_uring_enter",
+            libc::syscall(libc::SYS_io_uring_enter, -1, 0, 0, 0, 0, 0),
+        );
+        check_eperm(
+            "io_uring_register",
+            libc::syscall(libc::SYS_io_uring_register, -1, 0, 0, 0),
+        );
+        // Unapproved prctl options (e.g., PR_SET_TIMERSLACK=29, PR_GET_NO_NEW_PRIVS=39)
+        check_eperm(
+            "prctl(PR_SET_TIMERSLACK)",
+            libc::syscall(libc::SYS_prctl, 29, 1000, 0, 0, 0),
+        );
+        check_eperm(
+            "prctl(PR_GET_NO_NEW_PRIVS)",
+            libc::syscall(libc::SYS_prctl, 39, 0, 0, 0, 0),
+        );
+        check_eperm(
+            "prctl(PR_SET_MDWE)",
+            libc::syscall(
+                libc::SYS_prctl,
+                PR_SET_MDWE,
+                PR_MDWE_REFUSE_EXEC_GAIN,
+                0,
+                0,
+                0,
+            ),
+        );
+
+        // Alternative W^X / shared memory / protection-key syscalls -> EPERM
+        let memfd_name = CString::new("aurora_probe_memfd").unwrap();
+        check_eperm(
+            "memfd_create",
+            libc::syscall(libc::SYS_memfd_create, memfd_name.as_ptr(), 0),
+        );
+        check_eperm(
+            "shmget",
+            libc::syscall(libc::SYS_shmget, libc::IPC_PRIVATE, 4096usize, 0o600),
+        );
+        check_eperm("shmat", libc::syscall(libc::SYS_shmat, -1, 0usize, 0));
+        check_eperm(
+            "shmctl",
+            libc::syscall(libc::SYS_shmctl, -1, libc::IPC_RMID, 0usize),
+        );
+        check_eperm(
+            "pkey_mprotect",
+            libc::syscall(
+                libc::SYS_pkey_mprotect,
+                0usize,
+                4096usize,
+                libc::PROT_READ,
+                -1,
+            ),
+        );
+        check_eperm("pkey_alloc", libc::syscall(libc::SYS_pkey_alloc, 0, 0));
+
+        // Disallowed SYS_seccomp operations and flag combinations -> EPERM
+        for op in [0u64, 2, 3] {
+            check_eperm(
+                "seccomp(bad_op)",
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    op as libc::c_long,
+                    SECCOMP_FILTER_FLAG_TSYNC as libc::c_long,
+                    0usize,
+                ),
+            );
+        }
+        for bad_flags in [
+            0u64,
+            1 << 1, // LOG
+            1 << 2, // SPEC_ALLOW
+            1 << 3, // NEW_LISTENER
+            1 << 4, // TSYNC_ESRCH
+            1 << 5, // WAIT_KILLABLE_RECV
+            (SECCOMP_FILTER_FLAG_TSYNC as u64) | (1 << 2),
+        ] {
+            check_eperm(
+                "seccomp(bad_flags)",
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    SECCOMP_SET_MODE_FILTER as libc::c_long,
+                    bad_flags as libc::c_long,
+                    0usize,
+                ),
+            );
+        }
+
+        // SYS_fcntl must remain allowed
+        let fd_flags = libc::syscall(libc::SYS_fcntl, 1, libc::F_GETFD);
+        if fd_flags < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            eprintln!("PROBE_EPERM_FAIL: fcntl(F_GETFD) failed unexpectedly: errno={errno}");
+            process::exit(1);
+        }
+    }
+
+    println!(
+        "PROBE_SECCOMP_EPERM_OK: all denied syscalls returned EPERM and fcntl remains allowed"
+    );
+    process::exit(0);
+}
+
+/// Verifies Stage 1 `EPERM` denials for `ptrace`, `bpf`, `process_vm_writev/readv`, and `userfaultfd`,
+/// explicitly distinguishing Seccomp Stage 1 enforcement from kernel/LSM/sysctl denials.
+fn probe_seccomp_audit_eperm() {
+    let check_eperm = |name: &str, ret: libc::c_long| {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if ret != -1 || errno != libc::EPERM {
+            eprintln!(
+                "PROBE_AUDIT_EPERM_FAIL: {name} returned ret={ret}, errno={errno} (expected -1/EPERM)"
+            );
+            process::exit(1);
+        }
+    };
+
+    unsafe {
+        // Confirm post-exec dumpability is 1 (before any Phase 4 PR_SET_DUMPABLE(0)),
+        // proving PTRACE_TRACEME is blocked by Seccomp Stage 1 rather than dumpability/Yama.
+        let dumpable = libc::prctl(PR_GET_DUMPABLE as libc::c_int, 0, 0, 0, 0);
+        if dumpable != 1 {
+            eprintln!(
+                "PROBE_AUDIT_EPERM_FAIL: expected post-exec PR_GET_DUMPABLE == 1, got {dumpable}"
+            );
+            process::exit(1);
+        }
+        check_eperm(
+            "ptrace(PTRACE_TRACEME while dumpable=1)",
+            libc::syscall(libc::SYS_ptrace, libc::PTRACE_TRACEME, 0, 0, 0),
+        );
+        check_eperm(
+            "ptrace(PTRACE_ATTACH self)",
+            libc::syscall(libc::SYS_ptrace, libc::PTRACE_ATTACH, libc::getpid(), 0, 0),
+        );
+        check_eperm(
+            "ptrace(PTRACE_SEIZE self)",
+            libc::syscall(libc::SYS_ptrace, libc::PTRACE_SEIZE, libc::getpid(), 0, 0),
+        );
+        // Nonexistent PID 999_999 would return ESRCH from kernel if not intercepted by Seccomp.
+        check_eperm(
+            "ptrace(PTRACE_ATTACH nonexistent)",
+            libc::syscall(libc::SYS_ptrace, libc::PTRACE_ATTACH, 999_999, 0, 0),
+        );
+        check_eperm(
+            "ptrace(PTRACE_SEIZE nonexistent)",
+            libc::syscall(libc::SYS_ptrace, libc::PTRACE_SEIZE, 999_999, 0, 0),
+        );
+
+        // Valid writable RW buffers (would succeed with ret=8 if not blocked by Seccomp)
+        let mut src = [0x41u8; 8];
+        let mut dst = [0u8; 8];
+        let local_iov = libc::iovec {
+            iov_base: src.as_mut_ptr() as *mut libc::c_void,
+            iov_len: src.len(),
+        };
+        let remote_iov = libc::iovec {
+            iov_base: dst.as_mut_ptr() as *mut libc::c_void,
+            iov_len: dst.len(),
+        };
+        check_eperm(
+            "process_vm_writev(RW)",
+            libc::syscall(
+                libc::SYS_process_vm_writev,
+                libc::getpid(),
+                &local_iov as *const libc::iovec,
+                1usize,
+                &remote_iov as *const libc::iovec,
+                1usize,
+                0usize,
+            ),
+        );
+        check_eperm(
+            "process_vm_readv(RW)",
+            libc::syscall(
+                libc::SYS_process_vm_readv,
+                libc::getpid(),
+                &remote_iov as *const libc::iovec,
+                1usize,
+                &local_iov as *const libc::iovec,
+                1usize,
+                0usize,
+            ),
+        );
+
+        // Both flags=0 and UFFD_USER_MODE_ONLY=1 must be rejected by Seccomp Stage 1
+        check_eperm("userfaultfd(0)", libc::syscall(libc::SYS_userfaultfd, 0));
+        check_eperm(
+            "userfaultfd(UFFD_USER_MODE_ONLY)",
+            libc::syscall(libc::SYS_userfaultfd, 1),
+        );
+
+        // Invalid cmd=9999 would return EINVAL from kernel BPF dispatcher if not blocked by Seccomp
+        check_eperm(
+            "bpf(BPF_MAP_CREATE)",
+            libc::syscall(libc::SYS_bpf, 0, 0usize, 0usize),
+        );
+        check_eperm(
+            "bpf(invalid_cmd)",
+            libc::syscall(libc::SYS_bpf, 9999, 0usize, 0usize),
+        );
+    }
+
+    println!(
+        "PROBE_SECCOMP_AUDIT_EPERM_OK: ptrace, bpf, process_vm_writev/readv, and userfaultfd blocked by Seccomp Stage 1"
+    );
+    process::exit(0);
+}
+
+/// Verifies permitted `prctl` operations (`PR_SET_DUMPABLE(0)`, `PR_GET_DUMPABLE`, `PR_SET_NAME`, `PR_GET_NAME`).
+fn probe_seccomp_prctl_ok() {
+    unsafe {
+        if libc::prctl(PR_SET_DUMPABLE as libc::c_int, 0, 0, 0, 0) != 0 {
+            eprintln!("PROBE_PRCTL_OK_FAIL: PR_SET_DUMPABLE(0) failed");
+            process::exit(1);
+        }
+        let d = libc::prctl(PR_GET_DUMPABLE as libc::c_int, 0, 0, 0, 0);
+        if d != 0 {
+            eprintln!("PROBE_PRCTL_OK_FAIL: PR_GET_DUMPABLE returned {d}, expected 0");
+            process::exit(1);
+        }
+        let name = b"aurora-probe\0";
+        if libc::prctl(PR_SET_NAME as libc::c_int, name.as_ptr(), 0, 0, 0) != 0 {
+            eprintln!("PROBE_PRCTL_OK_FAIL: PR_SET_NAME failed");
+            process::exit(1);
+        }
+        let mut out_name = [0u8; 16];
+        if libc::prctl(PR_GET_NAME as libc::c_int, out_name.as_mut_ptr(), 0, 0, 0) != 0 {
+            eprintln!("PROBE_PRCTL_OK_FAIL: PR_GET_NAME failed");
+            process::exit(1);
+        }
+        if !out_name.starts_with(b"aurora-probe\0") {
+            eprintln!("PROBE_PRCTL_OK_FAIL: PR_GET_NAME mismatch: {out_name:?}");
+            process::exit(1);
+        }
+        let mdwe = libc::prctl(PR_GET_MDWE, 0, 0, 0, 0);
+        if mdwe != PR_MDWE_REFUSE_EXEC_GAIN as libc::c_int {
+            eprintln!(
+                "PROBE_PRCTL_OK_FAIL: post-exec PR_GET_MDWE returned {mdwe}, expected {}",
+                PR_MDWE_REFUSE_EXEC_GAIN
+            );
+            process::exit(1);
+        }
+    }
+
+    println!("PROBE_SECCOMP_PRCTL_OK: PR_SET_DUMPABLE(0), PR_GET_DUMPABLE, PR_GET_MDWE(1), PR_SET_NAME, PR_GET_NAME succeeded");
+    process::exit(0);
+}
+
+/// Verifies scalar stream I/O works over inherited IPC socketpair on FD 0 while `sendmsg` (`SCM_RIGHTS`) fails with `EPERM`.
+fn probe_seccomp_ipc_compat() {
+    let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut sa_len: libc::socklen_t =
+        std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe { libc::getsockname(0, &mut sa as *mut _ as *mut libc::sockaddr, &mut sa_len) } != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        eprintln!("PROBE_IPC_FAIL: getsockname(0) failed: errno {errno}");
+        process::exit(1);
+    }
+
+    // Read ping over recvfrom / read on FD 0
+    let mut buf = [0u8; 64];
+    let n = unsafe {
+        libc::recvfrom(
+            0,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if n <= 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        eprintln!("PROBE_IPC_FAIL: recvfrom(0) failed: n={n}, errno={errno}");
+        process::exit(1);
+    }
+
+    // Attempt SCM_RIGHTS via sendmsg -> must return EPERM
+    let mut iov_buf = b"x".to_vec();
+    let mut iov = libc::iovec {
+        iov_base: iov_buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: 1,
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    let sm_ret = unsafe { libc::sendmsg(0, &msg, 0) };
+    let sm_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if sm_ret != -1 || sm_errno != libc::EPERM {
+        eprintln!("PROBE_IPC_FAIL: expected sendmsg EPERM, got ret={sm_ret}, errno={sm_errno}");
+        process::exit(1);
+    }
+
+    // Echo reply using sendto (scalar stream syscall)
+    let reply = b"PONG_IPC_OK\n";
+    let sent = unsafe {
+        libc::sendto(
+            0,
+            reply.as_ptr() as *const libc::c_void,
+            reply.len(),
+            0,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if sent != reply.len() as isize {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        eprintln!("PROBE_IPC_FAIL: sendto(0) failed: sent={sent}, errno={errno}");
+        process::exit(1);
+    }
+
+    println!("PROBE_SECCOMP_IPC_OK: bidirectional scalar stream IPC works and sendmsg blocked");
+    process::exit(0);
+}
+
+/// Verifies a child filter can be stacked via `SYS_seccomp(TSYNC)` (Phase 4 compatibility) without weakening Stage 1.
+fn probe_seccomp_stage2_stack() {
+    let mut b = BpfBuilder::new();
+    let lbl_deny = b.new_label();
+    let lbl_allow = b.new_label();
+
+    b.ld_abs_w(SECCOMP_DATA_ARCH_OFFSET).unwrap();
+    b.jump_if(
+        libc::BPF_JEQ as u16,
+        AUDIT_ARCH_X86_64,
+        None,
+        Some(lbl_deny),
+    )
+    .unwrap();
+    b.ld_abs_w(SECCOMP_DATA_NR_OFFSET).unwrap();
+    b.jump_if(
+        libc::BPF_JEQ as u16,
+        libc::SYS_execveat as u32,
+        Some(lbl_deny),
+        Some(lbl_allow),
+    )
+    .unwrap();
+
+    b.bind_label(lbl_deny).unwrap();
+    b.ret_k(libc::SECCOMP_RET_ERRNO | (libc::EACCES as u32))
+        .unwrap();
+    b.bind_label(lbl_allow).unwrap();
+    b.ret_k(libc::SECCOMP_RET_ALLOW).unwrap();
+
+    let mut insns = b.build().unwrap();
+    let prog = libc::sock_fprog {
+        len: insns.len() as u16,
+        filter: insns.as_mut_ptr(),
+    };
+
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER as libc::c_ulong,
+            libc::SECCOMP_FILTER_FLAG_TSYNC,
+            &prog as *const libc::sock_fprog,
+        )
+    };
+    if ret != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        eprintln!("PROBE_STAGE2_STACK_FAIL: seccomp(TSYNC) failed: ret={ret}, errno={errno}");
+        process::exit(1);
+    }
+
+    // Stage 2 restriction active (execveat returns EACCES)
+    let path_c = CString::new("/usr/bin/python3").unwrap();
+    let argv = [path_c.as_ptr(), std::ptr::null()];
+    let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+    unsafe {
+        libc::syscall(
+            libc::SYS_execveat,
+            libc::AT_FDCWD,
+            path_c.as_ptr(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+            0,
+        )
+    };
+    let exec_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if exec_errno != libc::EACCES {
+        eprintln!(
+            "PROBE_STAGE2_STACK_FAIL: expected EACCES from stacked execveat, got {exec_errno}"
+        );
+        process::exit(1);
+    }
+
+    // Stage 1 restriction remains intact (cannot be weakened by Stage 2's default ALLOW)
+    let sock_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    let sock_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if sock_fd >= 0 || sock_errno != libc::EPERM {
+        eprintln!("PROBE_STAGE2_STACK_FAIL: Stage 1 socket restriction weakened!");
+        process::exit(1);
+    }
+
+    println!(
+        "PROBE_SECCOMP_STAGE2_STACK_OK: child filter stacked cleanly without weakening Stage 1"
+    );
+    process::exit(0);
+}
+
+/// Verifies MDWE W^X enforcement, non-bypassability of `/dev/shm` & `MS_NOEXEC` / RO mounts, and `fcntl`.
+fn probe_mdwe_wx() {
+    unsafe {
+        // 1. Confirm MDWE survived execve()
+        let mdwe = libc::prctl(PR_GET_MDWE, 0, 0, 0, 0);
+        if mdwe != PR_MDWE_REFUSE_EXEC_GAIN as libc::c_int {
+            eprintln!("PROBE_MDWE_FAIL: post-exec PR_GET_MDWE={mdwe}, expected 1");
+            process::exit(1);
+        }
+
+        // 2. Direct anonymous RWX mmap -> EACCES
+        let rwx = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        let rwx_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if rwx != libc::MAP_FAILED || rwx_errno != libc::EACCES {
+            eprintln!("PROBE_MDWE_FAIL: mmap(RWX) unexpected rwx={rwx:?}, errno={rwx_errno}");
+            process::exit(1);
+        }
+
+        // 3. Anonymous RW mmap + mprotect(RW -> RX) -> EACCES
+        let rw = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if rw == libc::MAP_FAILED {
+            eprintln!("PROBE_MDWE_FAIL: mmap(RW) failed");
+            process::exit(1);
+        }
+        std::ptr::write_bytes(rw as *mut u8, 0xC3, 1);
+        let mp_rx = libc::mprotect(rw, 4096, libc::PROT_READ | libc::PROT_EXEC);
+        let mp_rx_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        libc::munmap(rw, 4096);
+        if mp_rx != -1 || mp_rx_errno != libc::EACCES {
+            eprintln!("PROBE_MDWE_FAIL: mprotect(RW->RX) ret={mp_rx}, errno={mp_rx_errno}");
+            process::exit(1);
+        }
+
+        // 4. Anonymous PROT_READ mmap + mprotect(R -> RX) -> EACCES
+        let ro = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if ro == libc::MAP_FAILED {
+            eprintln!("PROBE_MDWE_FAIL: mmap(R) failed");
+            process::exit(1);
+        }
+        let mp_r_to_rx = libc::mprotect(ro, 4096, libc::PROT_READ | libc::PROT_EXEC);
+        let mp_r_to_rx_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        libc::munmap(ro, 4096);
+        if mp_r_to_rx != -1 || mp_r_to_rx_errno != libc::EACCES {
+            eprintln!(
+                "PROBE_MDWE_FAIL: mprotect(R->RX) ret={mp_r_to_rx}, errno={mp_r_to_rx_errno}"
+            );
+            process::exit(1);
+        }
+    }
+
+    // 5. /dev/shm does not exist and cannot be created/written inside sandbox rootfs
+    if Path::new("/dev/shm").exists() {
+        eprintln!("PROBE_MDWE_FAIL: /dev/shm unexpectedly exists inside sandbox rootfs");
+        process::exit(1);
+    }
+    if let Ok(()) = fs::create_dir("/dev/shm") {
+        eprintln!("PROBE_MDWE_FAIL: creating /dev/shm succeeded unexpectedly");
+        process::exit(1);
+    }
+
+    // 6. /tmp is mounted MS_NOEXEC -> file-backed MAP_SHARED PROT_EXEC fails with EPERM
+    let tmp_path = Path::new("/tmp/mdwe_noexec.bin");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(tmp_path)
+            .expect("Failed to create /tmp/mdwe_noexec.bin");
+        f.write_all(&[0xC3; 64]).unwrap();
+    }
+    let tmp_ro = fs::File::open(tmp_path).expect("Failed to reopen /tmp/mdwe_noexec.bin");
+    use std::os::unix::io::AsRawFd;
+    let tmp_rx = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_EXEC,
+            libc::MAP_SHARED,
+            tmp_ro.as_raw_fd(),
+            0,
+        )
+    };
+    let tmp_rx_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    drop(tmp_ro);
+    let _ = fs::remove_file(tmp_path);
+    if tmp_rx != libc::MAP_FAILED || tmp_rx_errno != libc::EPERM {
+        eprintln!(
+            "PROBE_MDWE_FAIL: /tmp MAP_SHARED|PROT_EXEC unexpected ptr={tmp_rx:?}, errno={tmp_rx_errno}"
+        );
+        process::exit(1);
+    }
+
+    // 7. Read-only /usr cannot be opened read-write to forge writable alias
+    if OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/usr/bin/python3")
+        .is_ok()
+    {
+        eprintln!("PROBE_MDWE_FAIL: opened /usr/bin/python3 for writing unexpectedly");
+        process::exit(1);
+    }
+
+    println!(
+        "PROBE_MDWE_WX_OK: MDWE enforces W^X and /dev/shm + MS_NOEXEC + RO mounts block aliases"
+    );
+    process::exit(0);
+}
+
+/// Executes `/usr/bin/python3 -I -S -B` inside the sandboxed environment to prove Python startup, stdlib imports, & threading work under MDWE + Stage 1.
+fn probe_python_exec_check() {
+    let py = CString::new("/usr/bin/python3").unwrap();
+    let a0 = CString::new("python3").unwrap();
+    let a1 = CString::new("-I").unwrap();
+    let a2 = CString::new("-S").unwrap();
+    let a3 = CString::new("-B").unwrap();
+    let a4 = CString::new("-c").unwrap();
+    let a5 = CString::new("import json, hashlib, ssl, socket, importlib.util, threading; assert hashlib.sha256(b'aurora').hexdigest(); assert json.loads('{\"ok\":true}')['ok']; t = threading.Thread(target=lambda: None, name='py-worker'); t.start(); t.join(); print('PROBE_PYTHON_EXEC_OK')").unwrap();
+    let argv = [
+        a0.as_ptr(),
+        a1.as_ptr(),
+        a2.as_ptr(),
+        a3.as_ptr(),
+        a4.as_ptr(),
+        a5.as_ptr(),
+        std::ptr::null(),
+    ];
+    let e0 = CString::new("PYTHONUNBUFFERED=1").unwrap();
+    let e1 = CString::new("LC_ALL=C.UTF-8").unwrap();
+    let e2 = CString::new("LANG=C.UTF-8").unwrap();
+    let envp = [e0.as_ptr(), e1.as_ptr(), e2.as_ptr(), std::ptr::null()];
+    unsafe { libc::execve(py.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    eprintln!("PROBE_PYTHON_EXEC_FAIL: execve(/usr/bin/python3) failed: errno {errno}");
+    process::exit(1);
 }

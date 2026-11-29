@@ -25,6 +25,7 @@ use aurora_worker_launcher::caps::{
     verify_setup_capabilities_effective,
 };
 use aurora_worker_launcher::idmap::configure_default_idmap;
+use aurora_worker_launcher::landlock::apply_landlock;
 use aurora_worker_launcher::ns::{
     unshare_mount_ns, unshare_net_ns, unshare_pid_ns, unshare_user_ns,
 };
@@ -36,6 +37,7 @@ use aurora_worker_launcher::reaper::SignalContext;
 use aurora_worker_launcher::rootfs::{
     construct_and_pivot_rootfs_with_options, create_unique_sandbox_root, purge_setup_fds,
 };
+use aurora_worker_launcher::seccomp::{assert_single_threaded, install_stage1_filter};
 use aurora_worker_launcher::{LauncherError, ERR_PDEATH_FAILED};
 use std::env;
 use std::ffi::{CString, OsStr};
@@ -508,6 +510,24 @@ fn main() {
         // Restore SIGPIPE to SIG_DFL immediately before execve
         if let Err(e) = SignalContext::restore_sigpipe_default() {
             eprintln!("aurora-worker-child: {e}");
+            process::exit(e.exit_code());
+        }
+
+        // 4. Assert single-threaded state immediately before Landlock enforcement
+        if let Err(e) = assert_single_threaded("pre-landlock confinement") {
+            eprintln!("aurora-worker-child: {e}");
+            process::exit(e.exit_code());
+        }
+
+        // 5. Apply version-aware Landlock ruleset (closes all temporary path/ruleset FDs)
+        if let Err(e) = apply_landlock(config.probe_exe.is_some()) {
+            eprintln!("aurora-worker-child: landlock enforcement failed: {e}");
+            process::exit(e.exit_code());
+        }
+
+        // 6. Install Seccomp Stage 1 filter (also verifies single-threaded state + NoNewPrivs)
+        if let Err(e) = install_stage1_filter() {
+            eprintln!("aurora-worker-child: seccomp stage 1 failed: {e}");
             process::exit(e.exit_code());
         }
 
