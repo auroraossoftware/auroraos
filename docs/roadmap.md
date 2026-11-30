@@ -2,7 +2,7 @@
 
 * **Status:** Living Document
 * **Authoritative Architecture Context:** [ADR-001](decisions/0001-core-daemon-and-worker-runtime-architecture.md), [ADR-002](decisions/0002-capability-and-permission-architecture.md), and [Vertical Slice Prototype Design](vertical-slice-prototype-design.md)
-* **Current Progress:** Milestones 1–9 Complete; Milestone 10 in Progress (M10a Complete)
+* **Current Progress:** Milestones 1–9 Complete; Milestone 10 in Progress (M10a, M10b, and M10c Phases 1–3 Complete; M10c Phase 4 & M10d Remaining)
 
 ---
 
@@ -31,7 +31,7 @@ The milestones documented below track prototype implementation progress against 
 | **M7** | Security, Rejection & Fault Containment Tests | **Complete** (Reconciled Prototype Scope) | Adversarial test harness, non-destructive socket pre-checking, fail-closed invalidation, and documented threat-model boundaries. |
 | **M8** | System Audit & Performance Baselines | **Complete** | End-to-end audit, performance baselines, proposal flood protection, and proposed ADR-003. |
 | **M9** | Reliable IPC & Worker Lifecycle Management | **Complete** | Anonymous socketpair IPC, low-descriptor safety, lazy recovery with bounded restarts, PR_SET_PDEATHSIG child containment, orderly shutdown ladder. |
-| **M10** | Operating-System-Enforced Worker Sandboxing | **In Progress** (M10a Complete) | Process confinement: pre-exec isolation, Landlock filesystem controls, Seccomp-BPF, cgroups v2, network disconnection. |
+| **M10** | Operating-System-Enforced Worker Sandboxing | **In Progress** (M10a, M10b, M10c Phases 1–3 Complete) | Process confinement: pre-exec isolation, Landlock filesystem controls, Seccomp-BPF, cgroups v2, network disconnection. |
 
 ---
 
@@ -532,7 +532,7 @@ The milestones documented below track prototype implementation progress against 
 
 ## 5. Milestone 10: Operating-System-Enforced Worker Sandboxing & Security Boundaries
 
-* **Status:** In Progress (Sub-milestones M10a and M10b Complete; M10c and M10d Planned)
+* **Status:** In Progress (Sub-milestones M10a and M10b Complete; M10c Phases 1–3 Complete, Phase 4 Pending; M10d Planned)
 * **Objective:** "If the Python AI worker is completely compromised, it must not gain unrestricted access to the host system. It must operate within an explicitly defined, operating-system-enforced security boundary."
 * **Execution Strategy:** Divided into four strictly sequential sub-milestones:
 
@@ -597,14 +597,15 @@ The milestones documented below track prototype implementation progress against 
 ---
 
 ### Sub-milestone M10c: Sandbox Implementation
-* **Status:** Planned
+* **Status:** In Progress (Phases 1–3 Complete; Phase 4 Planned)
 * **Purpose:** Implement the sandbox launcher, supervisor integration, procfs verification, and runtime isolation controls without regressing existing M1–M9 vertical slice capabilities or IPC contracts.
-* **Planned Deliverables:**
-  * Trusted launcher binary implementation.
-  * Supervisor integration: spawning worker via trusted launcher with low-descriptor safety.
-  * Procfs external verification checks (`/proc/<pid>/status` for `NoNewPrivs` and `Seccomp`).
-  * Restricted scratch directory lifecycle management.
-  * Error mapping: `SupervisorError::SandboxUnavailable`, `SupervisorError::SandboxVerificationFailed`.
+* **Completed Deliverables (Phases 1–3):**
+  * **Phase 1:** Native Rust launcher (`crates/aurora-worker-launcher`) implementing rootless namespaces (`CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWNS`, `CLONE_NEWPID`), UID/GID mapping, `pivot_root` minimal rootfs with `procfs` `subset=pid`, 5-set capability purge, `NoNewPrivs`, pre-exec `PR_SET_DUMPABLE(0)`, two-way `pdeath` sync, and `SIGTERM`-forwarding proxy reaper (`tests/launcher_isolation_tests.rs`).
+  * **Phase 2:** Version-aware Landlock (ABI v4 baseline with v5/v6/v8 probing), MDWE (`PR_SET_MDWE`), and Seccomp-BPF Stage 1 syscall filtering (`tests/landlock_seccomp_tests.rs`).
+  * **Phase 3:** `WorkerSupervisor` launcher integration, `--sandbox-root` lifecycle, cgroup startup gate (FD 4), atomic binary FD 3 sync frames + `pidfd`/procfs identity verification, bounded stderr drain thread, and `CgroupManager` (`zbus` `systemd >= 253` transient scopes + delegated cgroup v2 subtrees) with `Strict` default and `--permissive` fallback (`tests/phase3_sync_protocol_tests.rs`, `tests/supervisor_sandbox_lifecycle_tests.rs`).
+* **Remaining Deliverables (Phase 4):**
+  * Isolated Python bootstrap (`worker/bootstrap.py` under `python3 -I -S -B`), native `aurora_seal` C extension for post-exec `PR_SET_DUMPABLE(0)` re-lock and Seccomp Stage 2 (`execve`/`execveat` seal), and end-to-end sandboxed Python worker verification (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs`).
+* **Reference Plan:** [`docs/plans/m10/m10c-plan.md`](plans/m10/m10c-plan.md)
 
 ---
 
