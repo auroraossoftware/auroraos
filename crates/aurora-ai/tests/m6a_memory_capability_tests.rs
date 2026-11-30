@@ -14,13 +14,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aurora_ai::{
-    CapabilityDispatcher, CapabilityExecutionError, CallerIdentity, LinuxProcMeminfoMemoryProvider,
+    CallerIdentity, CapabilityDispatcher, CapabilityExecutionError, LinuxProcMeminfoMemoryProvider,
     MemoryProvider, MockCpuProvider, MockMemoryProvider, PolicyEngine, SupervisorConfig,
     WorkerSupervisor,
 };
-use aurora_protocol::{
-    CapabilityOutcome, ProposeCapability, TurnStatus, CURRENT_PROTOCOL_VERSION,
-};
+use aurora_protocol::{CapabilityOutcome, ProposeCapability, TurnStatus, CURRENT_PROTOCOL_VERSION};
 
 fn get_workspace_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -37,6 +35,12 @@ fn create_test_config(test_name: &str) -> SupervisorConfig {
         std::process::id()
     ));
     let mut config = SupervisorConfig::default()
+        .with_sandbox_mode(aurora_ai::SandboxMode::Permissive)
+        .with_test_legacy_worker_command(vec![
+            "python3".to_string(),
+            "-m".to_string(),
+            "worker.main".to_string(),
+        ])
         .with_socket_path(temp_socket)
         .with_handshake_timeout(Duration::from_secs(5));
     config.working_dir = Some(get_workspace_root());
@@ -67,11 +71,8 @@ fn test_authorized_caller_sys_memory_read_succeeds_with_structured_telemetry() {
         "available_mb": 11500,
     })));
 
-    let dispatcher = CapabilityDispatcher::new_with_providers(
-        policy,
-        mock_cpu.clone(),
-        mock_mem.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_providers(policy, mock_cpu.clone(), mock_mem.clone());
     let proposal = make_memory_proposal(serde_json::json!({}));
 
     let result = dispatcher.execute_proposal(&caller, &proposal);
@@ -109,11 +110,8 @@ fn test_unauthorized_caller_sys_memory_read_denied_and_never_invokes_provider() 
         "total_mb": 16000,
     })));
 
-    let dispatcher = CapabilityDispatcher::new_with_providers(
-        policy,
-        mock_cpu.clone(),
-        mock_mem.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_providers(policy, mock_cpu.clone(), mock_mem.clone());
     let proposal = make_memory_proposal(serde_json::json!({}));
 
     let result = dispatcher.execute_proposal(&caller, &proposal);
@@ -149,11 +147,8 @@ fn test_anonymous_caller_sys_memory_read_denied_and_never_invokes_provider() {
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let dispatcher = CapabilityDispatcher::new_with_providers(
-        policy,
-        mock_cpu.clone(),
-        mock_mem.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_providers(policy, mock_cpu.clone(), mock_mem.clone());
 
     let proposal = make_memory_proposal(serde_json::json!({}));
     let result = dispatcher.execute_proposal(&anon_caller, &proposal);
@@ -178,11 +173,8 @@ fn test_invalid_parameters_for_sys_memory_read_rejected_and_never_invokes_provid
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let dispatcher = CapabilityDispatcher::new_with_providers(
-        policy,
-        mock_cpu.clone(),
-        mock_mem.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_providers(policy, mock_cpu.clone(), mock_mem.clone());
 
     // sys.memory.read accepts null or empty object {}, unexpected arguments must fail
     let invalid_param_proposal = make_memory_proposal(serde_json::json!({
@@ -200,7 +192,9 @@ fn test_invalid_parameters_for_sys_memory_read_rejected_and_never_invokes_provid
     match result.outcome {
         CapabilityOutcome::Failure { error } => {
             assert_eq!(error.code, "PERMISSION_DENIED");
-            assert!(error.message.contains("Parameter or scope validation failed"));
+            assert!(error
+                .message
+                .contains("Parameter or scope validation failed"));
         }
         CapabilityOutcome::Success { .. } => panic!("Invalid parameters succeeded unexpectedly"),
     }
@@ -215,13 +209,13 @@ fn test_memory_provider_execution_failure_distinguished_from_permission_denied()
     // Provider simulates a host I/O failure when reading /proc/meminfo
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_failure(
-        CapabilityExecutionError::new("IO_ERROR", "Failed to open /proc/meminfo: No such file or directory"),
+        CapabilityExecutionError::new(
+            "IO_ERROR",
+            "Failed to open /proc/meminfo: No such file or directory",
+        ),
     ));
-    let dispatcher = CapabilityDispatcher::new_with_providers(
-        policy,
-        mock_cpu.clone(),
-        mock_mem.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_providers(policy, mock_cpu.clone(), mock_mem.clone());
 
     let proposal = make_memory_proposal(serde_json::json!({}));
     let result = dispatcher.execute_proposal(&caller, &proposal);
@@ -248,12 +242,16 @@ fn test_real_linux_proc_meminfo_provider_reads_and_parses_real_system_metrics() 
     let provider = LinuxProcMeminfoMemoryProvider::new();
     assert_eq!(provider.path(), PathBuf::from("/proc/meminfo"));
 
-    let telemetry = provider.read_memory().expect("Failed to read host /proc/meminfo");
+    let telemetry = provider
+        .read_memory()
+        .expect("Failed to read host /proc/meminfo");
 
     let total = telemetry["total_mb"].as_u64().expect("Missing total_mb");
     let used = telemetry["used_mb"].as_u64().expect("Missing used_mb");
     let free = telemetry["free_mb"].as_u64().expect("Missing free_mb");
-    let available = telemetry["available_mb"].as_u64().expect("Missing available_mb");
+    let available = telemetry["available_mb"]
+        .as_u64()
+        .expect("Missing available_mb");
 
     assert!(total > 0, "total_mb must be positive");
     assert!(available > 0, "available_mb must be positive");
@@ -273,11 +271,7 @@ fn test_supervisor_enforces_authorization_before_memory_execution() {
         "available_mb": 6144,
     })));
     let policy = PolicyEngine::new_mvp(PathBuf::from("/tmp/sandbox"));
-    let dispatcher = CapabilityDispatcher::new_with_providers(
-        policy,
-        mock_cpu,
-        mock_mem.clone(),
-    );
+    let dispatcher = CapabilityDispatcher::new_with_providers(policy, mock_cpu, mock_mem.clone());
 
     let mut supervisor = WorkerSupervisor::with_dispatcher(config, dispatcher);
     let caller = CallerIdentity::principal("client-app");
@@ -321,11 +315,7 @@ fn test_authorized_end_to_end_memory_request_flow() {
         "available_mb": 12288,
     })));
 
-    let dispatcher = CapabilityDispatcher::new_with_providers(
-        policy,
-        mock_cpu,
-        mock_mem.clone(),
-    );
+    let dispatcher = CapabilityDispatcher::new_with_providers(policy, mock_cpu, mock_mem.clone());
     let mut supervisor = WorkerSupervisor::with_dispatcher(config, dispatcher);
 
     supervisor.start().expect("Supervisor failed to start");
@@ -348,7 +338,7 @@ fn test_authorized_end_to_end_memory_request_flow() {
     );
     assert_eq!(mock_mem.invocation_count(), 1);
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// End-to-end test proving: untrusted proposal -> policy DENY -> memory provider invocation count == 0.
@@ -365,11 +355,7 @@ fn test_unauthorized_end_to_end_memory_request_denied_provider_count_zero() {
         "total_mb": 8192,
     })));
 
-    let dispatcher = CapabilityDispatcher::new_with_providers(
-        policy,
-        mock_cpu,
-        mock_mem.clone(),
-    );
+    let dispatcher = CapabilityDispatcher::new_with_providers(policy, mock_cpu, mock_mem.clone());
     let mut supervisor = WorkerSupervisor::with_dispatcher(config, dispatcher);
 
     supervisor.start().expect("Supervisor failed to start");
@@ -388,7 +374,7 @@ fn test_unauthorized_end_to_end_memory_request_denied_provider_count_zero() {
     assert_eq!(turn.status, TurnStatus::Error);
     assert!(turn.response_text.contains("PERMISSION_DENIED"));
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// End-to-end test with real Linux /proc/meminfo provider through live worker.
@@ -420,5 +406,5 @@ fn test_real_proc_meminfo_end_to_end_request_flow() {
         turn.response_text
     );
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }

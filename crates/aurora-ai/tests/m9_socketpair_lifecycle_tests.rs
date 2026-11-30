@@ -55,7 +55,14 @@ fn create_test_config() -> SupervisorConfig {
     let dummy_socket_path = std::env::temp_dir().join(format!(
         "aurora-m9-dummy-{unique_id}-{sanitized_thread_id}.sock"
     ));
-    let mut config = SupervisorConfig::default().with_socket_path(dummy_socket_path);
+    let mut config = SupervisorConfig::default()
+        .with_sandbox_mode(aurora_ai::SandboxMode::Permissive)
+        .with_test_legacy_worker_command(vec![
+            "python3".to_string(),
+            "-m".to_string(),
+            "worker.main".to_string(),
+        ])
+        .with_socket_path(dummy_socket_path);
     config.working_dir = Some(get_workspace_root());
     config.handshake_timeout = Duration::from_secs(5);
     config.socket_timeout = Duration::from_secs(5);
@@ -142,7 +149,7 @@ fn test_m9_ipc_01_nominal_socketpair_handshake_and_disklessness() {
     );
 
     // 4. Clean shutdown
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     assert_eq!(supervisor.state(), WorkerState::Terminated);
     assert!(!dummy_path.exists());
 }
@@ -222,7 +229,7 @@ fn test_m9_recov_01_idle_worker_crash_detection_via_poll_status() {
 
     // State transitions to Recovering
     assert_eq!(supervisor.state(), WorkerState::Recovering);
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 // ============================================================================
@@ -235,7 +242,7 @@ fn test_m9_recov_02_active_turn_crash_no_replay() {
 
     // Custom worker script: performs handshake, accepts RequestTurn, proposes sys.cpu.read,
     // receives CapabilityResult, then immediately exits with status 42 (crash mid-turn).
-    config.worker_command = vec![
+    config.set_test_legacy_worker_command(vec![
         "python3".to_string(),
         "-c".to_string(),
         r#"
@@ -279,7 +286,7 @@ res_line = sf.readline()
 os._exit(42)
 "#
         .to_string(),
-    ];
+    ]);
 
     let mock_cpu = std::sync::Arc::new(MockCpuProvider::with_success(serde_json::json!({
         "cpu_count": 4,
@@ -314,7 +321,7 @@ os._exit(42)
     assert_eq!(mock_cpu.invocation_count(), 1);
     assert_eq!(supervisor.state(), WorkerState::Recovering);
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 // ============================================================================
@@ -363,7 +370,7 @@ fn test_m9_recov_03_lazy_recovery_on_next_request() {
     let pid2 = supervisor.worker_pid().expect("Worker PID 2 must exist");
     assert_ne!(pid1, pid2, "Replacement worker must have a distinct PID");
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 // ============================================================================
@@ -398,7 +405,7 @@ fn test_m9_recov_04_idle_crash_followed_by_execute_turn_recovers() {
     let pid2 = supervisor.worker_pid().expect("Worker PID 2 must exist");
     assert_ne!(pid1, pid2);
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 // ============================================================================
@@ -434,11 +441,11 @@ fn test_m9_limit_01_three_consecutive_failed_replacements_transitions_to_degrade
     assert_eq!(supervisor.consecutive_restarts(), 0);
 
     // Reconfigure command to a failing command to simulate failed replacement attempts
-    supervisor.config_mut().worker_command = vec![
+    supervisor.config_mut().set_test_legacy_worker_command(vec![
         "python3".to_string(),
         "-c".to_string(),
         "import sys; sys.exit(1)".to_string(),
-    ];
+    ]);
 
     // Replacement Attempt 1/3 fails
     let res1 = supervisor.execute_turn(&caller, "prompt 1");
@@ -467,16 +474,16 @@ fn test_m9_limit_01_three_consecutive_failed_replacements_transitions_to_degrade
     assert_eq!(supervisor.poll_status().unwrap(), WorkerStatus::Degraded);
 
     // Reset API restores supervisor when valid command is re-supplied
-    supervisor.config_mut().worker_command = vec![
+    supervisor.config_mut().set_test_legacy_worker_command(vec![
         "python3".to_string(),
         "-m".to_string(),
         "worker.main".to_string(),
-    ];
+    ]);
     supervisor.reset().expect("Operator reset must succeed");
     assert_eq!(supervisor.state(), WorkerState::Ready);
     assert_eq!(supervisor.consecutive_restarts(), 0);
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 // ============================================================================
@@ -520,7 +527,7 @@ fn test_m9_limit_02_flapping_worker_healthy_window_reset() {
     assert_eq!(status, WorkerStatus::Running);
     assert_eq!(supervisor.consecutive_restarts(), 0);
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 // ============================================================================
@@ -536,7 +543,7 @@ fn test_m9_shut_01_orderly_eof_shutdown_and_reap() {
     let pid = supervisor.worker_pid().expect("PID must exist");
 
     // Invocate shutdown: drops socket endpoint, closing stream (EOF)
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     assert_eq!(supervisor.state(), WorkerState::Terminated);
 
     // Verify child process was reaped and no zombie remains
@@ -560,7 +567,7 @@ fn test_m9_shut_02_escalation_to_sigterm_and_sigkill() {
     let mut config = create_test_config();
 
     // Worker script that ignores SIGTERM and loops indefinitely on EOF
-    config.worker_command = vec![
+    config.set_test_legacy_worker_command(vec![
         "python3".to_string(),
         "-c".to_string(),
         r#"
@@ -590,7 +597,7 @@ while True:
         time.sleep(0.05)
 "#
         .to_string(),
-    ];
+    ]);
 
     let mut supervisor = WorkerSupervisor::new(config);
     supervisor.start().expect("Supervisor start failed");
@@ -598,7 +605,7 @@ while True:
 
     let shutdown_start = Instant::now();
     // shutdown() escalates: EOF (200ms) -> SIGTERM (300ms) -> SIGKILL -> mandatory wait()
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     let elapsed = shutdown_start.elapsed();
 
     // Verify escalation completed within expected time window (~500ms to 2s)
@@ -627,12 +634,23 @@ while True:
 fn test_m9_shut_03_abrupt_daemon_sigkill_terminates_worker_via_pdeathsig() {
     let _guard = lock_test_guard();
     let workspace_root = get_workspace_root();
-    let binary_path = env!("CARGO_BIN_EXE_aurora-ai");
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_aurora-ai"));
+    let target_dir = binary_path.parent().expect("target dir missing");
+    let probe_path = target_dir.join("aurora-dummy-probe");
+    let launcher_path = target_dir.join("aurora-worker-launcher");
+    assert!(
+        probe_path.exists() && launcher_path.exists(),
+        "Expected aurora-dummy-probe and aurora-worker-launcher alongside aurora-ai in {}",
+        target_dir.display()
+    );
 
-    // Spawn daemon process running supervision loop for 60 seconds
-    let mut daemon_cmd = Command::new(binary_path);
+    // Spawn daemon process running supervision loop for 60 seconds in permissive confined harness mode
+    let mut daemon_cmd = Command::new(&binary_path);
     daemon_cmd
         .current_dir(&workspace_root)
+        .arg("--permissive")
+        .arg("--test-probe-harness")
+        .arg(&probe_path)
         .arg("--duration")
         .arg("60")
         .stdout(Stdio::piped())
@@ -713,7 +731,7 @@ fn test_m9_sigint_01_active_turn_sigint_interruption_no_hang() {
     config.socket_timeout = Duration::from_millis(300);
 
     // Worker that sleeps during turn execution
-    config.worker_command = vec![
+    config.set_test_legacy_worker_command(vec![
         "python3".to_string(),
         "-c".to_string(),
         r#"
@@ -736,7 +754,7 @@ line = sf.readline()
 time.sleep(5)
 "#
         .to_string(),
-    ];
+    ]);
 
     let mut supervisor = WorkerSupervisor::new(config);
     let caller = CallerIdentity::principal("user");
@@ -769,7 +787,7 @@ time.sleep(5)
     );
 
     // Verify supervisor shuts down and cleans up worker without hanging
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     unsafe {
         let check = libc::kill(pid as libc::pid_t, 0);
         assert_eq!(check, -1);
@@ -842,7 +860,7 @@ fn test_m9_leak_01_descriptor_leak_invariance_across_10_restart_cycles() {
         final_fd_nums.difference(&baseline_fd_nums)
     );
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 // ============================================================================
@@ -850,8 +868,37 @@ fn test_m9_leak_01_descriptor_leak_invariance_across_10_restart_cycles() {
 // ============================================================================
 #[test]
 fn test_m9_reg_01_all_four_mvp_capabilities_regression_over_socketpair() {
+    struct TempSandboxDir(PathBuf);
+
+    impl Drop for TempSandboxDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     let _guard = lock_test_guard();
-    let config = create_test_config();
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut attempt = 0u32;
+    let demo_sandbox = loop {
+        let candidate = std::env::temp_dir().join(format!(
+            "aurora-m9-demo-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(e) => panic!("create demo sandbox failed: {e}"),
+        }
+    };
+    let _sandbox_cleanup = TempSandboxDir(demo_sandbox.clone());
+
+    let config = create_test_config().with_demo_sandbox_path(&demo_sandbox);
     let mut supervisor = WorkerSupervisor::new(config);
     let caller = CallerIdentity::principal("test-user");
 
@@ -911,8 +958,6 @@ fn test_m9_reg_01_all_four_mvp_capabilities_regression_over_socketpair() {
     );
 
     // 4. fs.file.read
-    let demo_sandbox = supervisor.config().demo_sandbox_path.clone();
-    fs::create_dir_all(&demo_sandbox).expect("create demo sandbox failed");
     let test_file = demo_sandbox.join("sample.txt");
     fs::write(&test_file, "AURORA_DEMO_CONTENT_M9").expect("write test file failed");
 
@@ -926,6 +971,6 @@ fn test_m9_reg_01_all_four_mvp_capabilities_regression_over_socketpair() {
         turn_fs.response_text
     );
 
-    let _ = fs::remove_file(&test_file);
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
+    drop(supervisor);
 }

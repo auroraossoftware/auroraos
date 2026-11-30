@@ -43,6 +43,12 @@ fn create_test_config(test_name: &str, sandbox_path: &Path) -> SupervisorConfig 
         std::process::id()
     ));
     let mut config = SupervisorConfig::default()
+        .with_sandbox_mode(aurora_ai::SandboxMode::Permissive)
+        .with_test_legacy_worker_command(vec![
+            "python3".to_string(),
+            "-m".to_string(),
+            "worker.main".to_string(),
+        ])
         .with_socket_path(temp_socket)
         .with_handshake_timeout(Duration::from_secs(5))
         .with_demo_sandbox_path(sandbox_path);
@@ -883,7 +889,7 @@ fn test_authorized_end_to_end_file_read_turn() {
     );
     assert!(turn.response_text.contains("File content (26 bytes):"));
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     let _ = fs::remove_dir_all(&sandbox);
 }
 
@@ -909,7 +915,7 @@ fn test_unauthorized_end_to_end_file_read_turn_denied() {
     assert!(turn.response_text.contains("PERMISSION_DENIED"));
     assert!(!turn.response_text.contains("Hidden confidential text"));
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     let _ = fs::remove_dir_all(&sandbox);
 }
 
@@ -941,6 +947,6 @@ fn test_escape_end_to_end_file_read_turn_denied() {
     assert!(turn.response_text.contains("PERMISSION_DENIED"));
     assert!(!turn.response_text.contains("Outside root secret"));
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     let _ = fs::remove_dir_all(&base);
 }

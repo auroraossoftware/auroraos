@@ -376,14 +376,20 @@ impl PdeathLauncher {
         }
     }
 
-    fn handshake_stage(
+    /// Runs a Stage 1 or Stage 2 handshake step. `on_armed` runs strictly after `expected_req`
+    /// is verified and strictly before sending `resp_tok` to release the worker child.
+    fn handshake_stage<F>(
         &self,
         sfd: RawFd,
         child_pid: libc::pid_t,
         expected_req: u8,
         resp_tok: u8,
         pause_before_reply: Option<(&PdeathTestHook, PdeathPausePoint)>,
-    ) -> Result<HandshakeOutcome, LauncherError> {
+        mut on_armed: F,
+    ) -> Result<HandshakeOutcome, LauncherError>
+    where
+        F: FnMut() -> Result<(), LauncherError>,
+    {
         ensure_sigpipe_ignored()?;
 
         let mut poll_fds = [
@@ -462,6 +468,8 @@ impl PdeathLauncher {
                     )));
                 }
 
+                on_armed()?;
+
                 if let Some((hook, stage)) = pause_before_reply {
                     hook.trigger(stage)?;
                 }
@@ -497,14 +505,18 @@ impl PdeathLauncher {
         }
     }
 
-    /// Stage 1 launcher handshake (`TOKEN_EARLY_ARMED` -> `TOKEN_EARLY_CONTINUE`).
-    /// Keeps pipe descriptors open for Stage 2 unless child terminated.
-    pub fn handshake_early(
+    /// Stage 1 launcher handshake (`TOKEN_EARLY_ARMED` -> `TOKEN_EARLY_CONTINUE`), running `on_armed`
+    /// strictly after `TOKEN_EARLY_ARMED` and before sending `TOKEN_EARLY_CONTINUE`.
+    pub fn handshake_early_with_on_armed<F>(
         &self,
         sfd: RawFd,
         child_pid: libc::pid_t,
         test_hook: Option<&PdeathTestHook>,
-    ) -> Result<HandshakeOutcome, LauncherError> {
+        on_armed: F,
+    ) -> Result<HandshakeOutcome, LauncherError>
+    where
+        F: FnMut() -> Result<(), LauncherError>,
+    {
         let pause = test_hook.map(|h| (h, PdeathPausePoint::LauncherBeforeEarlyContinue));
         let outcome = self.handshake_stage(
             sfd,
@@ -512,6 +524,7 @@ impl PdeathLauncher {
             TOKEN_EARLY_ARMED,
             TOKEN_EARLY_CONTINUE,
             pause,
+            on_armed,
         )?;
         if matches!(outcome, HandshakeOutcome::ChildTerminated(_)) {
             unsafe {
@@ -522,6 +535,17 @@ impl PdeathLauncher {
         Ok(outcome)
     }
 
+    /// Stage 1 launcher handshake (`TOKEN_EARLY_ARMED` -> `TOKEN_EARLY_CONTINUE`).
+    /// Keeps pipe descriptors open for Stage 2 unless child terminated.
+    pub fn handshake_early(
+        &self,
+        sfd: RawFd,
+        child_pid: libc::pid_t,
+        test_hook: Option<&PdeathTestHook>,
+    ) -> Result<HandshakeOutcome, LauncherError> {
+        self.handshake_early_with_on_armed(sfd, child_pid, test_hook, || Ok(()))
+    }
+
     /// Stage 2 final launcher handshake (`TOKEN_ARMED` -> `TOKEN_CONTINUE`), closing both descriptors.
     pub fn handshake(
         self,
@@ -530,7 +554,15 @@ impl PdeathLauncher {
         test_hook: Option<&PdeathTestHook>,
     ) -> Result<HandshakeOutcome, LauncherError> {
         let pause = test_hook.map(|h| (h, PdeathPausePoint::LauncherBeforeFinalContinue));
-        let res = self.handshake_stage(sfd, child_pid, TOKEN_ARMED, TOKEN_CONTINUE, pause);
+        let res =
+            self.handshake_stage(
+                sfd,
+                child_pid,
+                TOKEN_ARMED,
+                TOKEN_CONTINUE,
+                pause,
+                || Ok(()),
+            );
         unsafe {
             libc::close(self.c2l_r);
             libc::close(self.l2c_w);

@@ -17,8 +17,8 @@ use crate::provider::{
     ProcessProvider, SandboxedLocalFileProvider,
 };
 use aurora_protocol::{
-    CapabilityError, CapabilityOutcome, CapabilityResult, CURRENT_PROTOCOL_VERSION,
-    ProposeCapability,
+    CapabilityError, CapabilityOutcome, CapabilityResult, ProposeCapability,
+    CURRENT_PROTOCOL_VERSION,
 };
 
 /// Coordinates capability authorization and execution.
@@ -229,11 +229,9 @@ impl CapabilityDispatcher {
         }
 
         // Step 2: Deterministic policy authorization
-        let decision = self.policy_engine.evaluate(
-            caller,
-            &proposal.capability_name,
-            &proposal.parameters,
-        );
+        let decision =
+            self.policy_engine
+                .evaluate(caller, &proposal.capability_name, &proposal.parameters);
 
         // Step 3: Enforce policy decision (fail-closed)
         match decision {
@@ -302,7 +300,9 @@ impl CapabilityDispatcher {
                                             outcome: CapabilityOutcome::Failure {
                                                 error: CapabilityError {
                                                     code: "INVALID_ARGUMENT".to_string(),
-                                                    message: "Invalid or malformed 'limit' parameter".to_string(),
+                                                    message:
+                                                        "Invalid or malformed 'limit' parameter"
+                                                            .to_string(),
                                                 },
                                             },
                                         };
@@ -345,7 +345,7 @@ impl CapabilityDispatcher {
                                 },
                             },
                         }
-                    },
+                    }
                     "fs.file.read" => {
                         let path = match &proposal.parameters {
                             serde_json::Value::Object(map) => match map.get("path") {
@@ -408,9 +408,7 @@ impl CapabilityDispatcher {
                         outcome: CapabilityOutcome::Failure {
                             error: CapabilityError {
                                 code: "NOT_IMPLEMENTED".to_string(),
-                                message: format!(
-                                    "Capability '{unimplemented}' is not implemented"
-                                ),
+                                message: format!("Capability '{unimplemented}' is not implemented"),
                             },
                         },
                     },

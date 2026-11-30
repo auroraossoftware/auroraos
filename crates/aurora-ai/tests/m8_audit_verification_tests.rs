@@ -531,7 +531,7 @@ fn test_descriptor_leakage_under_sustained_turns() {
     }
 
     worker_handle.join().expect("worker thread panicked");
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 
     // Record final open descriptors after 500 turns
     let fds_final = get_persistent_fds();
@@ -605,6 +605,12 @@ fn test_external_python_worker_and_daemon_descriptor_leakage_under_sustained_tur
     .expect("failed to write sandbox file fixture");
 
     let config = SupervisorConfig::default()
+        .with_sandbox_mode(aurora_ai::SandboxMode::Permissive)
+        .with_test_legacy_worker_command(vec![
+            "python3".to_string(),
+            "-m".to_string(),
+            "worker.main".to_string(),
+        ])
         .with_working_dir(workspace_root)
         .with_socket_path(&temp_socket)
         .with_demo_sandbox_path(&sandbox_dir)
@@ -760,7 +766,7 @@ fn test_external_python_worker_and_daemon_descriptor_leakage_under_sustained_tur
     );
 
     // 9. Clean shutdown and reap child process
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 
     // Verify child process is reaped and socket file is unlinked
     assert!(
@@ -846,7 +852,7 @@ fn test_long_running_session_memory_observations() {
     }
 
     worker_handle.join().expect("worker thread panicked");
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 
     // Verify all 1,000 turns completed and report empirical memory trajectory
     assert_eq!(observations.len(), 5);

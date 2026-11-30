@@ -120,9 +120,9 @@ impl CapabilityRegistry {
                 match params {
                     serde_json::Value::Null => Ok(()),
                     serde_json::Value::Object(map) if map.is_empty() => Ok(()),
-                    serde_json::Value::Object(map) => {
-                        Err(format!("Unexpected parameters for telemetry capability: {map:?}"))
-                    }
+                    serde_json::Value::Object(map) => Err(format!(
+                        "Unexpected parameters for telemetry capability: {map:?}"
+                    )),
                     _ => Err("Expected JSON object or null for telemetry parameters".to_string()),
                 }
             }
@@ -393,7 +393,10 @@ mod tests {
             .validate_parameters("proc.list", &serde_json::json!({"limit": 10.5}))
             .is_err());
         assert!(registry
-            .validate_parameters("proc.list", &serde_json::json!({"limit": 10, "extra": "field"}))
+            .validate_parameters(
+                "proc.list",
+                &serde_json::json!({"limit": 10, "extra": "field"})
+            )
             .is_err());
         assert!(registry
             .validate_parameters("proc.list", &serde_json::json!({"unexpected": 123}))

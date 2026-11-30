@@ -54,6 +54,10 @@ fn main() {
         "seccomp-stage2-stack" => probe_seccomp_stage2_stack(),
         "mdwe-wx" => probe_mdwe_wx(),
         "python-exec-check" => probe_python_exec_check(),
+        "phase3-harness" => {
+            let mode = args.get(2).map(|s| s.as_str()).unwrap_or("ready");
+            probe_phase3_harness(mode);
+        }
         other => {
             eprintln!("Unknown probe: {other}");
             process::exit(2);
@@ -1597,4 +1601,300 @@ fn probe_python_exec_check() {
     let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     eprintln!("PROBE_PYTHON_EXEC_FAIL: execve(/usr/bin/python3) failed: errno {errno}");
     process::exit(1);
+}
+
+/// Fixed in-tree Phase 3 test harness implementing Milestone 3 boot-ack (FD 5), FD 3 closure
+/// self-verification, worker-child RLIMIT inspection, bounded stderr stress, SIGTERM -> 143
+/// exit handling, and ADR-003 JSON-line IPC over FD 0 (no production bootstrap bypass).
+fn probe_phase3_harness(mode: &str) {
+    use std::io::BufRead;
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::net::UnixStream;
+
+    extern "C" fn handle_sigterm(_sig: libc::c_int) {
+        unsafe { libc::_exit(143) };
+    }
+
+    // Install PID 1 SIGTERM handler returning 143 for escalation verification
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_sigterm as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+
+    // 1. Confirm FD 3 (sync_write) was atomically closed by FD_CLOEXEC across execve()
+    if unsafe { libc::fcntl(3, libc::F_GETFD) } != -1 {
+        eprintln!("PHASE3_HARNESS_FAIL: FD 3 remained open across execve");
+        process::exit(10);
+    }
+
+    // 2. Duplicate FD 0 without hardcoding target FD number, then redirect FD 0 -> /dev/null
+    let ipc_fd = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
+    if ipc_fd < 3 {
+        eprintln!("PHASE3_HARNESS_FAIL: F_DUPFD_CLOEXEC(0) failed");
+        process::exit(11);
+    }
+    let dev_null_c = CString::new("/dev/null").unwrap();
+    let null_fd = unsafe { libc::open(dev_null_c.as_ptr(), libc::O_RDONLY) };
+    if null_fd >= 0 {
+        unsafe {
+            libc::dup2(null_fd, 0);
+            if null_fd != 0 {
+                libc::close(null_fd);
+            }
+        }
+    }
+
+    // 3. Optional RLIMIT verification
+    if mode == "check-rlimits" {
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        for (res, expected, name) in [
+            (libc::RLIMIT_CORE, 0u64, "RLIMIT_CORE"),
+            (libc::RLIMIT_NOFILE, 64u64, "RLIMIT_NOFILE"),
+            (libc::RLIMIT_FSIZE, 100 * 1024 * 1024, "RLIMIT_FSIZE"),
+        ] {
+            if unsafe { libc::getrlimit(res, &mut rl) } != 0 || rl.rlim_cur != expected {
+                eprintln!(
+                    "PHASE3_HARNESS_FAIL: {name} expected {expected}, got cur={} max={}",
+                    rl.rlim_cur, rl.rlim_max
+                );
+                process::exit(12);
+            }
+        }
+    }
+
+    // 4. Exercise FD 5 boot acknowledgement (0x02 + close(5))
+    if mode == "boot-ack-fail" {
+        eprintln!("PHASE3_HARNESS_BOOT_ACK_FAIL_SIMULATED");
+        process::exit(13);
+    }
+    if mode != "no-boot-ack" {
+        let tok = [aurora_worker_launcher::sync::BOOT_ACK_ENTERED];
+        let w = unsafe { libc::write(5, tok.as_ptr() as *const libc::c_void, 1) };
+        unsafe { libc::close(5) };
+        if w != 1 {
+            eprintln!("PHASE3_HARNESS_FAIL: FD 5 boot ack write returned {w}");
+            process::exit(14);
+        }
+    } else {
+        unsafe { libc::close(5) };
+    }
+
+    if let Some(code_str) = mode.strip_prefix("exit-") {
+        let code = code_str.parse::<i32>().unwrap_or(42);
+        process::exit(code);
+    }
+
+    // 5. Optional stderr flooding stress before handshake (> 128 KiB + > 64 KiB single line)
+    if mode == "stderr-flood" {
+        let stderr = std::io::stderr();
+        let mut lock = stderr.lock();
+        let long_line = format!("{}\n", "A".repeat(70 * 1024));
+        let _ = lock.write_all(long_line.as_bytes());
+        for i in 0..1500u32 {
+            let line = format!("flood-line-{i:04}: {}\n", "B".repeat(96));
+            let _ = lock.write_all(line.as_bytes());
+        }
+        let _ = lock.flush();
+    }
+
+    let mut stream = unsafe { UnixStream::from_raw_fd(ipc_fd) };
+    let clone_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("PHASE3_HARNESS_FAIL: try_clone ipc stream: {e}");
+            process::exit(15);
+        }
+    };
+    let mut reader = std::io::BufReader::new(clone_stream);
+
+    // 6. ADR-003 Handshake
+    let mut hs_line = String::new();
+    match reader.read_line(&mut hs_line) {
+        Ok(0) => process::exit(0),
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("PHASE3_HARNESS_FAIL: handshake read error: {e}");
+            process::exit(16);
+        }
+    }
+
+    let hs_status = if mode == "incompatible-version" {
+        "incompatible_version"
+    } else {
+        "ready"
+    };
+    let hs_resp = format!(
+        "{{\"type\":\"handshake_response\",\"protocol_version\":1,\"worker_version\":\"0.1.0\",\"status\":\"{hs_status}\"}}\n"
+    );
+    if stream.write_all(hs_resp.as_bytes()).is_err() || stream.flush().is_err() {
+        process::exit(17);
+    }
+    if mode == "incompatible-version" {
+        process::exit(2);
+    }
+
+    // 7. Turn loop (or hang-ipc / crash-mid-turn / ignore-sigterm-and-hang simulation)
+    if mode == "ignore-eof-hang" {
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return,
+            Ok(_) => {
+                if mode == "hang-ipc" {
+                    thread::sleep(Duration::from_secs(10));
+                    continue;
+                }
+                if mode == "crash-mid-turn" {
+                    eprintln!("PHASE3_HARNESS_CRASH_MID_TURN");
+                    process::exit(42);
+                }
+                let turn_id = extract_json_string_field(&line, "turn_id")
+                    .unwrap_or_else(|| "turn-unknown".to_string());
+                let prompt = extract_json_string_field(&line, "prompt").unwrap_or_default();
+                let response_text =
+                    if let Some(workload_out) = run_phase3_workload_if_requested(mode, &prompt) {
+                        workload_out
+                    } else {
+                        format!("phase3-harness-ok:{turn_id}")
+                    };
+                let resp = format!(
+                    "{{\"type\":\"complete_turn\",\"protocol_version\":1,\"turn_id\":\"{turn_id}\",\"status\":\"success\",\"response_text\":\"{response_text}\"}}\n"
+                );
+                if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn run_phase3_workload_if_requested(mode: &str, prompt: &str) -> Option<String> {
+    if let Some(ms_str) = prompt.strip_prefix("workload:cpu-burn:") {
+        let ms = ms_str.trim().parse::<u64>().unwrap_or(500).clamp(10, 3000);
+        let dur = Duration::from_millis(ms);
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            handles.push(thread::spawn(move || {
+                let start = std::time::Instant::now();
+                let mut acc: u64 = 1;
+                while start.elapsed() < dur {
+                    for i in 1..1024u64 {
+                        acc = acc.wrapping_mul(6364136223846793005).wrapping_add(i);
+                    }
+                    std::hint::black_box(acc);
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        return Some(format!("cpu-burn-ok:ms={ms}"));
+    }
+
+    if let Some(cnt_str) = prompt.strip_prefix("workload:pids-saturate:") {
+        let target = cnt_str.trim().parse::<usize>().unwrap_or(40).clamp(1, 64);
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let mut handles = Vec::new();
+        let mut failed: usize = 0;
+        for _ in 0..target {
+            let g = std::sync::Arc::clone(&gate);
+            match thread::Builder::new().spawn(move || {
+                let (lock, cv) = &*g;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+            }) {
+                Ok(h) => handles.push(h),
+                Err(_) => failed += 1,
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+        {
+            let (lock, cv) = &*gate;
+            let mut ready = lock.lock().unwrap();
+            *ready = true;
+            cv.notify_all();
+        }
+        let spawned = handles.len();
+        for h in handles {
+            let _ = h.join();
+        }
+        return Some(format!(
+            "pids-saturate-ok:spawned={spawned},failed={failed}"
+        ));
+    }
+
+    if let Some(mib_str) = prompt.strip_prefix("workload:mem-touch:") {
+        let mib = mib_str.trim().parse::<usize>().unwrap_or(16).clamp(1, 64);
+        let bytes = mib * 1024 * 1024;
+        let mut buf = vec![0u8; bytes];
+        for off in (0..bytes).step_by(4096) {
+            unsafe {
+                std::ptr::write_volatile(buf.as_mut_ptr().add(off), 0x5A);
+            }
+        }
+        std::hint::black_box(&buf);
+        drop(buf);
+        return Some(format!("mem-touch-ok:mib={mib}"));
+    }
+
+    if let Some(mib_str) = prompt.strip_prefix("workload:oom-exhaust:") {
+        if mode != "destructive-oom" {
+            return Some("oom-refused:mode-not-destructive-oom".to_string());
+        }
+        let Ok(cg) = fs::read_to_string("/proc/self/cgroup") else {
+            return Some("oom-refused:unreadable-proc-cgroup".to_string());
+        };
+        let v2_line = cg
+            .lines()
+            .find(|l| l.starts_with("0::"))
+            .unwrap_or("")
+            .trim();
+        if v2_line == "0::/" || !v2_line.contains("aurora-worker-") {
+            return Some(format!("oom-refused:unexpected-cgroup:{v2_line}"));
+        }
+
+        let target_mib = mib_str
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(640)
+            .clamp(1, 2048);
+        // Companion thread proves OOMPolicy=kill / memory.oom.group=1 terminates all tasks together.
+        let _companion = thread::spawn(|| loop {
+            thread::sleep(Duration::from_secs(60));
+        });
+        let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(target_mib);
+        for _ in 0..target_mib {
+            let mut chunk = vec![0u8; 1024 * 1024];
+            for off in (0..chunk.len()).step_by(4096) {
+                unsafe {
+                    std::ptr::write_volatile(chunk.as_mut_ptr().add(off), 0xA5);
+                }
+            }
+            chunks.push(chunk);
+        }
+        std::hint::black_box(&chunks);
+        return Some(format!("oom-exhaust-finished:mib={target_mib}"));
+    }
+
+    None
 }

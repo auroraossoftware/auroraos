@@ -12,8 +12,9 @@
 //! 5. Monitors worker health and shuts down cleanly without resource leaks.
 
 use aurora_ai::{
-    CallerIdentity, SupervisorConfig, SupervisorError, WorkerStatus, WorkerSupervisor,
+    CallerIdentity, SandboxMode, SupervisorConfig, SupervisorError, WorkerStatus, WorkerSupervisor,
 };
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut caller_name = None;
     let mut unauthorized = false;
     let mut anonymous = false;
+    let mut permissive_requested = false;
+    let mut probe_harness: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -78,6 +81,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     i += 1;
                 }
             }
+            "--permissive" => {
+                permissive_requested = true;
+                config = config.with_sandbox_mode(SandboxMode::Permissive);
+            }
+            "--test-probe-harness" => {
+                if i + 1 < args.len() {
+                    probe_harness = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            }
             "--help" | "-h" => {
                 println!("Usage: aurora-ai [OPTIONS]");
                 println!("Options:");
@@ -90,12 +103,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  --socket-path <PATH>     Custom private Unix domain socket path");
                 println!("  --test-handshake-only    Perform startup handshake and exit");
                 println!("  --duration <SECS>        Run daemon supervision loop for N seconds");
+                println!("  --permissive             Explicitly opt into permissive mode (no cgroup containment)");
                 println!("  --help, -h               Show this help message");
                 return Ok(());
             }
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(ref probe_path) = probe_harness {
+        if !permissive_requested || probe_path.file_name() != Some(OsStr::new("aurora-dummy-probe"))
+        {
+            return Err(Box::new(SupervisorError::SandboxUnavailable(
+                "--test-probe-harness requires --permissive and strictly targets aurora-dummy-probe"
+                    .to_string(),
+            )));
+        }
+        config = config.with_test_probe_harness(
+            probe_path.clone(),
+            vec!["phase3-harness".to_string(), "ready".to_string()],
+        );
     }
 
     println!("Socket path: {}", config.socket_path.display());
@@ -136,7 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if test_handshake_only {
         println!("Handshake verified successfully. Shutting down cleanly...");
-        supervisor.shutdown();
+        supervisor.shutdown()?;
         println!("Clean shutdown complete.");
         return Ok(());
     }
@@ -157,11 +185,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 eprintln!("Turn execution failed with error: {e}");
-                supervisor.shutdown();
+                if let Err(ce) = supervisor.shutdown() {
+                    eprintln!("Shutdown cleanup failed: {ce}");
+                }
                 std::process::exit(1);
             }
         }
-        supervisor.shutdown();
+        supervisor.shutdown()?;
         println!("Clean shutdown complete.");
         return Ok(());
     }
@@ -178,7 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         match supervisor.poll_status() {
-            Ok(WorkerStatus::Running) => {
+            Ok(WorkerStatus::Running | WorkerStatus::RunningDegradedIsolation) => {
                 std::thread::sleep(Duration::from_millis(100));
             }
             Ok(WorkerStatus::Terminated(exit_code)) => {
@@ -206,7 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    supervisor.shutdown();
+    supervisor.shutdown()?;
     println!("aurora-ai daemon stopped cleanly.");
     Ok(())
 }

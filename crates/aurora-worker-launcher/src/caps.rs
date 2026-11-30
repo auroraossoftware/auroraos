@@ -247,6 +247,38 @@ pub fn apply_security_locks() -> Result<(), LauncherError> {
     Ok(())
 }
 
+/// Default supplementary POSIX resource limits applied solely to the confined worker child.
+pub const WORKER_RLIMIT_CORE: libc::rlim_t = 0;
+pub const WORKER_RLIMIT_NOFILE: libc::rlim_t = 64;
+pub const WORKER_RLIMIT_FSIZE_BYTES: libc::rlim_t = 100 * 1024 * 1024; // 100 MiB
+
+/// Applies supplementary POSIX resource limits (`RLIMIT_CORE=0`, `RLIMIT_NOFILE=64`,
+/// `RLIMIT_FSIZE=100M`) strictly to the confined worker child after FD pruning and
+/// immediately before security filters/`execve()`.
+pub fn apply_worker_rlimits() -> Result<(), LauncherError> {
+    let limits = [
+        ("RLIMIT_CORE", libc::RLIMIT_CORE, WORKER_RLIMIT_CORE),
+        ("RLIMIT_NOFILE", libc::RLIMIT_NOFILE, WORKER_RLIMIT_NOFILE),
+        (
+            "RLIMIT_FSIZE",
+            libc::RLIMIT_FSIZE,
+            WORKER_RLIMIT_FSIZE_BYTES,
+        ),
+    ];
+    for (name, resource, val) in limits {
+        let rlim = libc::rlimit {
+            rlim_cur: val,
+            rlim_max: val,
+        };
+        let ret = unsafe { libc::setrlimit(resource, &rlim) };
+        if ret != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return Err(LauncherError::Os(name, errno));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

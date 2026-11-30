@@ -205,7 +205,10 @@ mod tests {
 
         let decision = engine.evaluate(&caller, "fake.unknown.tool", &serde_json::json!({}));
         assert!(decision.is_denied());
-        assert!(decision.reason().unwrap().contains("Unknown or unregistered"));
+        assert!(decision
+            .reason()
+            .unwrap()
+            .contains("Unknown or unregistered"));
     }
 
     #[test]
@@ -213,9 +216,13 @@ mod tests {
         let engine = PolicyEngine::new_mvp(PathBuf::from("/tmp/demo"));
         let caller = CallerIdentity::principal("user-1");
 
-        let decision = engine.evaluate(&caller, "invalid_name_without_dots", &serde_json::json!({}));
+        let decision =
+            engine.evaluate(&caller, "invalid_name_without_dots", &serde_json::json!({}));
         assert!(decision.is_denied());
-        assert!(decision.reason().unwrap().contains("Malformed capability name"));
+        assert!(decision
+            .reason()
+            .unwrap()
+            .contains("Malformed capability name"));
     }
 
     #[test]

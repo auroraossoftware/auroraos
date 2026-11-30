@@ -168,7 +168,7 @@ fn test_landlock_tcp_bind_and_connect_denied_without_seccomp() {
 
     if pid == 0 {
         drop(err_r);
-        let run = || -> Result<(), String> {
+        let prepare_ns = || -> Result<u32, String> {
             let host_uid = unsafe { libc::getuid() };
             let host_gid = unsafe { libc::getgid() };
             unshare_user_ns().map_err(|e| format!("unshare_user_ns: {e}"))?;
@@ -204,22 +204,46 @@ fn test_landlock_tcp_bind_and_connect_denied_without_seccomp() {
             let cap_last = get_cap_last_cap();
             // Unshare PID namespace before forking grandchild so private procfs subset=pid succeeds
             unshare_pid_ns().map_err(|e| format!("unshare_pid_ns: {e}"))?;
-            let grandchild = unsafe { libc::fork() };
-            if grandchild < 0 {
-                return Err(format!(
-                    "grandchild fork: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            if grandchild > 0 {
-                let mut gstatus: libc::c_int = 0;
-                unsafe { libc::waitpid(grandchild, &mut gstatus, 0) };
-                if libc::WIFEXITED(gstatus) && libc::WEXITSTATUS(gstatus) == 0 {
-                    return Ok(());
-                }
-                return Err(format!("grandchild exited with status {gstatus}"));
-            }
+            Ok(cap_last)
+        };
 
+        let cap_last = match prepare_ns() {
+            Ok(c) => c,
+            Err(msg) => {
+                let _ = err_w.write_all(msg.as_bytes());
+                drop(err_w);
+                unsafe { libc::_exit(1) };
+            }
+        };
+
+        let grandchild = unsafe { libc::fork() };
+        if grandchild < 0 {
+            let msg = format!("grandchild fork: {}", std::io::Error::last_os_error());
+            let _ = err_w.write_all(msg.as_bytes());
+            drop(err_w);
+            unsafe { libc::_exit(1) };
+        }
+        if grandchild > 0 {
+            let mut gstatus: libc::c_int = 0;
+            unsafe { libc::waitpid(grandchild, &mut gstatus, 0) };
+            if libc::WIFEXITED(gstatus) && libc::WEXITSTATUS(gstatus) == 0 {
+                drop(err_w);
+                unsafe { libc::_exit(0) };
+            }
+            let msg = format!("grandchild exited with status {gstatus}");
+            let _ = err_w.write_all(msg.as_bytes());
+            drop(err_w);
+            unsafe { libc::_exit(1) };
+        }
+
+        // Grandchild calls construct_and_pivot_rootfs_with_options -> purge_setup_fds(10),
+        // which closes all inherited FDs >= 10. Relinquish Rust ownership of err_w first so
+        // no File/OwnedFd destructor runs on an invalidated FD, and close it explicitly.
+        let err_w_fd = err_w.as_raw_fd();
+        std::mem::forget(err_w);
+        unsafe { libc::close(err_w_fd) };
+
+        let run_grandchild = || -> Result<(), String> {
             unshare_mount_ns().map_err(|e| format!("unshare_mount_ns: {e}"))?;
             construct_and_pivot_rootfs_with_options(true, &sandbox_dir, None, None, false)
                 .map_err(|e| format!("rootfs: {e}"))?;
@@ -254,14 +278,10 @@ fn test_landlock_tcp_bind_and_connect_denied_without_seccomp() {
             Ok(())
         };
 
-        match run() {
-            Ok(()) => {
-                drop(err_w);
-                unsafe { libc::_exit(0) };
-            }
+        match run_grandchild() {
+            Ok(()) => unsafe { libc::_exit(0) },
             Err(msg) => {
-                let _ = err_w.write_all(msg.as_bytes());
-                drop(err_w);
+                eprintln!("landlock tcp grandchild failed: {msg}");
                 unsafe { libc::_exit(1) };
             }
         }

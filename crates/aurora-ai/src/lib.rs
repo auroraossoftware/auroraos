@@ -4,19 +4,23 @@
 //! process lifecycle supervision, capability definitions, and the deterministic policy engine.
 
 pub mod capability;
+pub mod cgroup;
 pub mod config;
 pub mod dispatcher;
 pub mod identity;
 pub mod ipc;
 pub mod policy;
 pub mod provider;
+pub mod stderr_drain;
 pub mod supervisor;
+pub mod sync_client;
 
 pub use capability::{
     is_component_contained, normalize_path, validate_fs_path, CapabilityDefinition,
     CapabilityNature, CapabilityRegistry,
 };
-pub use config::SupervisorConfig;
+pub use cgroup::{CgroupError, CgroupHandle, CgroupManager};
+pub use config::{CgroupLimits, SandboxMode, SupervisorConfig};
 pub use dispatcher::CapabilityDispatcher;
 pub use identity::CallerIdentity;
 pub use ipc::{
@@ -30,4 +34,6 @@ pub use provider::{
     MemoryProvider, MockCpuProvider, MockFileProvider, MockMemoryProvider, MockProcessProvider,
     ProcessProvider, SandboxedLocalFileProvider, MAX_FILE_SIZE_BYTES,
 };
-pub use supervisor::{SupervisorError, WorkerState, WorkerStatus, WorkerSupervisor};
+pub use supervisor::{
+    SupervisorError, UnresolvedCgroupCleanup, WorkerState, WorkerStatus, WorkerSupervisor,
+};

@@ -48,6 +48,12 @@ fn create_unique_temp_socket(name: &str) -> PathBuf {
 fn create_test_config(test_name: &str) -> SupervisorConfig {
     let socket_path = create_unique_temp_socket(test_name);
     let mut config = SupervisorConfig::default()
+        .with_sandbox_mode(aurora_ai::SandboxMode::Permissive)
+        .with_test_legacy_worker_command(vec![
+            "python3".to_string(),
+            "-m".to_string(),
+            "worker.main".to_string(),
+        ])
         .with_socket_path(socket_path)
         .with_handshake_timeout(Duration::from_secs(5));
     config.working_dir = Some(get_workspace_root());
@@ -896,11 +902,11 @@ fn test_unsolicited_capability_proposal_before_request_turn() {
 #[test]
 fn test_handshake_connection_timeout_and_child_reap() {
     let mut config = create_test_config("flt_handshake_timeout");
-    config.worker_command = vec![
+    config.set_test_legacy_worker_command(vec![
         "python3".to_string(),
         "-c".to_string(),
         "import time; time.sleep(10)".to_string(),
-    ];
+    ]);
     config.handshake_timeout = Duration::from_millis(200);
 
     let mut supervisor = WorkerSupervisor::new(config);
@@ -920,7 +926,7 @@ fn test_handshake_connection_timeout_and_child_reap() {
         other => panic!("Expected HandshakeTimeout, got: {other:?}"),
     }
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     assert!(
         !socket_path.exists(),
         "Socket path should not exist after shutdown"
@@ -932,7 +938,7 @@ fn test_handshake_connection_timeout_and_child_reap() {
 #[test]
 fn test_turn_socket_read_timeout_and_cleanup() {
     let mut config = create_test_config("flt_turn_timeout");
-    config.worker_command = vec![
+    config.set_test_legacy_worker_command(vec![
         "python3".to_string(),
         "-c".to_string(),
         r#"
@@ -946,7 +952,7 @@ sf.flush()
 sf.readline() # Read RequestTurn
 time.sleep(10) # Hang indefinitely
 "#.to_string(),
-    ];
+    ]);
     config.handshake_timeout = Duration::from_secs(5);
     config = config.with_socket_timeout(Duration::from_millis(250));
 
@@ -975,7 +981,7 @@ time.sleep(10) # Hang indefinitely
         other => panic!("Expected IO timeout, got: {other:?}"),
     }
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// FLT-03: Worker crashes during result delivery (closes socket before reading result).
@@ -1260,9 +1266,8 @@ fn test_dangling_symlink_refuses_startup_without_deletion() {
 #[test]
 fn test_socket_path_replacement_safeguard() {
     let socket_path = create_unique_temp_socket("replacement_guard");
-    let mut config = SupervisorConfig::default()
-        .with_socket_path(socket_path.clone())
-        .with_handshake_timeout(Duration::from_secs(5));
+    let mut config =
+        create_test_config("replacement_guard_init").with_socket_path(socket_path.clone());
     config.working_dir = Some(get_workspace_root());
 
     let mut supervisor = WorkerSupervisor::new(config);
@@ -1274,7 +1279,7 @@ fn test_socket_path_replacement_safeguard() {
     fs::write(&socket_path, "REPLACEMENT_DATA").expect("write replacement failed");
 
     // Shutdown supervisor
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 
     // Replacement regular file must NOT have been deleted
     assert!(fs::symlink_metadata(&socket_path).is_ok());

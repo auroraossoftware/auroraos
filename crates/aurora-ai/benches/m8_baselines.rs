@@ -338,6 +338,12 @@ fn run_single_benchmark_run(run_index: usize, sandbox_root: &Path) -> BenchmarkR
         .to_path_buf();
 
     let config = SupervisorConfig::default()
+        .with_sandbox_mode(aurora_ai::SandboxMode::Permissive)
+        .with_test_legacy_worker_command(vec![
+            "python3".to_string(),
+            "-m".to_string(),
+            "worker.main".to_string(),
+        ])
         .with_working_dir(repo_root)
         .with_demo_sandbox_path(sandbox_root.to_path_buf())
         .with_max_proposals_per_turn(50);
@@ -505,7 +511,7 @@ fn run_single_benchmark_run(run_index: usize, sandbox_root: &Path) -> BenchmarkR
         scenario_results.push(stats);
     }
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 
     BenchmarkRun {
         run_index,

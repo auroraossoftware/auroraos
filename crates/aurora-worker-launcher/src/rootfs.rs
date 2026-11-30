@@ -6,7 +6,8 @@ use std::ffi::{CStr, CString, OsString};
 use std::fs;
 use std::mem;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 
 #[repr(C)]
@@ -750,6 +751,60 @@ pub fn create_unique_sandbox_root() -> Result<PathBuf, LauncherError> {
     Ok(path)
 }
 
+/// Validates a supervisor-supplied `--sandbox-root` host directory.
+///
+/// Requires: absolute path, real directory (not a symlink via `symlink_metadata`),
+/// owned by effective UID, no group/world write bits, and empty.
+pub fn validate_sandbox_root(dir: &Path) -> Result<PathBuf, LauncherError> {
+    if !dir.is_absolute() {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "sandbox_root must be an absolute path: {}",
+            dir.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        LauncherError::RootfsAssembly(format!(
+            "sandbox_root {} metadata inspection failed: {e}",
+            dir.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "sandbox_root {} must be a real non-symlink directory",
+            dir.display()
+        )));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "sandbox_root {} must be owned by UID {euid}, found {}",
+            dir.display(),
+            meta.uid()
+        )));
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o022) != 0 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "sandbox_root {} must not have group/world write permissions (mode {:o})",
+            dir.display(),
+            mode & 0o777
+        )));
+    }
+    let mut entries = fs::read_dir(dir).map_err(LauncherError::Io)?;
+    if entries
+        .next()
+        .transpose()
+        .map_err(LauncherError::Io)?
+        .is_some()
+    {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "sandbox_root {} must be empty",
+            dir.display()
+        )));
+    }
+    Ok(dir.to_path_buf())
+}
+
 /// Assembles the minimal root filesystem with default fallback selection.
 pub fn construct_and_pivot_rootfs(
     strict_mode: bool,
@@ -1075,19 +1130,51 @@ pub fn construct_and_pivot_rootfs_with_options(
     Ok(())
 }
 
-/// Closes all file descriptors >= `min_fd` using `close_range(2)` with fallback loop.
-pub fn purge_setup_fds(min_fd: u32) {
-    let ret = unsafe { libc::syscall(libc::SYS_close_range, min_fd, u32::MAX, 0) };
+/// Closes an inclusive descriptor range `[first_fd, last_fd]` using `close_range(2)` with fallback.
+pub fn purge_fd_range(first_fd: u32, last_fd: u32) {
+    if first_fd > last_fd {
+        return;
+    }
+    let ret = unsafe { libc::syscall(libc::SYS_close_range, first_fd, last_fd, 0) };
     if ret != 0 {
         let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-        let limit = if max_fd > 0 && max_fd < 65536 {
+        let sys_limit = if max_fd > 0 && max_fd < 65536 {
             max_fd as u32
         } else {
             4096
         };
-        for fd in min_fd..limit {
+        let end = last_fd.min(sys_limit.saturating_sub(1));
+        for fd in first_fd..=end {
             unsafe { libc::close(fd as libc::c_int) };
         }
+    }
+}
+
+/// Closes all file descriptors >= `min_fd` using `close_range(2)` with fallback loop.
+pub fn purge_setup_fds(min_fd: u32) {
+    purge_fd_range(min_fd, u32::MAX);
+}
+
+/// Selectively closes all descriptors `>= min_fd` except explicitly preserved descriptors.
+pub fn purge_fds_except(min_fd: u32, preserve: &[RawFd]) {
+    let mut keep: Vec<u32> = preserve
+        .iter()
+        .copied()
+        .filter(|&fd| fd >= min_fd as RawFd)
+        .map(|fd| fd as u32)
+        .collect();
+    keep.sort_unstable();
+    keep.dedup();
+
+    let mut cursor = min_fd;
+    for fd in keep {
+        if cursor < fd {
+            purge_fd_range(cursor, fd - 1);
+        }
+        cursor = fd.saturating_add(1);
+    }
+    if cursor < u32::MAX {
+        purge_fd_range(cursor, u32::MAX);
     }
 }
 

@@ -385,7 +385,9 @@ fn parse_meminfo_value(field_name: &str, rest: &str) -> Result<u64, CapabilityEx
         if unit != "kB" {
             return Err(CapabilityExecutionError::new(
                 "PARSE_ERROR",
-                format!("Unexpected unit '{unit}' for '{field_name}' in meminfo source (expected 'kB')"),
+                format!(
+                    "Unexpected unit '{unit}' for '{field_name}' in meminfo source (expected 'kB')"
+                ),
             ));
         }
     }
@@ -497,7 +499,10 @@ impl ProcessProvider for LinuxProcFsProcessProvider {
         let entries = std::fs::read_dir(&self.proc_path).map_err(|e| {
             CapabilityExecutionError::new(
                 "IO_ERROR",
-                format!("Failed to read process directory {}: {e}", self.proc_path.display()),
+                format!(
+                    "Failed to read process directory {}: {e}",
+                    self.proc_path.display()
+                ),
             )
         })?;
 
@@ -1158,7 +1163,8 @@ mod tests {
 
     #[test]
     fn test_linux_procfs_process_provider_with_synthetic_dir() {
-        let temp_dir = std::env::temp_dir().join(format!("aurora_test_proc_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("aurora_test_proc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -1196,7 +1202,9 @@ mod tests {
         // status file intentionally omitted to simulate process exit between comm and status read
 
         let provider = LinuxProcFsProcessProvider::with_path(&temp_dir);
-        let res = provider.list_processes(2).expect("Failed to list processes");
+        let res = provider
+            .list_processes(2)
+            .expect("Failed to list processes");
         let arr = res.as_array().expect("Expected JSON array");
 
         // Must be sorted by PID ascending (5, then 10) and truncated to limit (2)
@@ -1210,7 +1218,9 @@ mod tests {
         assert_eq!(arr[1]["memory_mb"], 2);
 
         // When listing with a larger limit (10), corrupt_proc (pid 30) must be skipped
-        let res_all = provider.list_processes(10).expect("Failed to list processes");
+        let res_all = provider
+            .list_processes(10)
+            .expect("Failed to list processes");
         let arr_all = res_all.as_array().expect("Expected JSON array");
         assert_eq!(arr_all.len(), 3); // 5, 10, 20 (30 is skipped due to malformed VmRSS, 99 skipped due to missing comm)
         assert_eq!(arr_all[0]["pid"], 5);

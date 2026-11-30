@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use aurora_ai::{
     CallerIdentity, CapabilityDispatcher, CapabilityExecutionError, MockCpuProvider, PolicyEngine,
-    SupervisorConfig, SupervisorError, WorkerStatus, WorkerSupervisor,
+    SandboxMode, SupervisorConfig, SupervisorError, WorkerStatus, WorkerSupervisor,
 };
 use aurora_protocol::{TurnStatus, CURRENT_PROTOCOL_VERSION};
 
@@ -41,6 +41,12 @@ fn create_test_config(test_name: &str) -> SupervisorConfig {
     let temp_socket =
         std::env::temp_dir().join(format!("aurora-m5-{test_name}-{}.sock", std::process::id()));
     let mut config = SupervisorConfig::default()
+        .with_sandbox_mode(SandboxMode::Permissive)
+        .with_test_legacy_worker_command(vec![
+            "python3".to_string(),
+            "-m".to_string(),
+            "worker.main".to_string(),
+        ])
         .with_socket_path(temp_socket)
         .with_handshake_timeout(Duration::from_secs(5));
     config.working_dir = Some(get_workspace_root());
@@ -90,7 +96,7 @@ fn test_authorized_end_to_end_request_flow() {
     assert_eq!(turn2.status, TurnStatus::Success);
     assert_eq!(mock_provider.invocation_count(), 2);
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// Test 2 (CRITICAL SECURITY INVARIANT): Unauthorized caller:
@@ -136,7 +142,7 @@ fn test_unauthorized_caller_proposal_denied_provider_invocation_count_zero() {
         complete_turn.response_text
     );
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// Test 2b: Unauthenticated anonymous caller denied and provider invocation count is zero.
@@ -161,7 +167,7 @@ fn test_anonymous_caller_proposal_denied_provider_invocation_count_zero() {
     assert!(complete_turn.response_text.contains("PERMISSION_DENIED"));
     assert!(complete_turn.response_text.contains("unauthenticated"));
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// Test 3: Invalid capability proposal: rejected before provider execution.
@@ -198,7 +204,7 @@ fn test_invalid_capability_name_rejected_before_provider_execution() {
         complete_turn.response_text
     );
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// Test 3b: Invalid parameters in proposal rejected before provider execution.
@@ -236,7 +242,7 @@ fn test_invalid_parameters_rejected_before_provider_execution() {
         complete_turn.response_text
     );
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// Test 3c: Unknown capability proposal rejected before provider execution.
@@ -265,7 +271,7 @@ fn test_unknown_capability_rejected_before_provider_execution() {
         .response_text
         .contains("Unknown or unregistered"));
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// Test 4: Worker disconnect/crash during a request: daemon handles failure without crashing.
@@ -319,7 +325,7 @@ fn test_worker_crash_during_request_handled_without_daemon_crash() {
     );
 
     // Clean shutdown must succeed and clean up socket file
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     assert!(!supervisor.socket_path().exists());
 }
 
@@ -363,7 +369,7 @@ fn test_capability_provider_failure_propagates_as_execution_error_not_permission
     );
     assert!(complete_turn.response_text.contains("/proc/stat"));
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// Test 6: Protocol validation: malformed or incompatible messages cannot bypass policy/execution boundary.
@@ -478,7 +484,7 @@ fn test_worker_cannot_bypass_daemon_authorization_path() {
     assert_eq!(turn.status, TurnStatus::Error);
     assert!(turn.response_text.contains("PERMISSION_DENIED"));
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// Test 8: Real Linux /proc/stat telemetry integration test end-to-end with live worker.
@@ -511,5 +517,5 @@ fn test_authorized_caller_real_proc_stat_end_to_end() {
         turn.response_text
     );
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }

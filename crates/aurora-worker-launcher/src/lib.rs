@@ -12,6 +12,7 @@ pub mod pdeath;
 pub mod reaper;
 pub mod rootfs;
 pub mod seccomp;
+pub mod sync;
 
 use std::fmt;
 

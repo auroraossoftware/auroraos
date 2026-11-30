@@ -17,13 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aurora_ai::{
-    CapabilityDispatcher, CapabilityExecutionError, CallerIdentity, LinuxProcFsProcessProvider,
+    CallerIdentity, CapabilityDispatcher, CapabilityExecutionError, LinuxProcFsProcessProvider,
     MockCpuProvider, MockMemoryProvider, MockProcessProvider, PolicyEngine, ProcessProvider,
     SupervisorConfig, WorkerSupervisor,
 };
-use aurora_protocol::{
-    CapabilityOutcome, ProposeCapability, TurnStatus, CURRENT_PROTOCOL_VERSION,
-};
+use aurora_protocol::{CapabilityOutcome, ProposeCapability, TurnStatus, CURRENT_PROTOCOL_VERSION};
 
 fn get_workspace_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -40,6 +38,12 @@ fn create_test_config(test_name: &str) -> SupervisorConfig {
         std::process::id()
     ));
     let mut config = SupervisorConfig::default()
+        .with_sandbox_mode(aurora_ai::SandboxMode::Permissive)
+        .with_test_legacy_worker_command(vec![
+            "python3".to_string(),
+            "-m".to_string(),
+            "worker.main".to_string(),
+        ])
         .with_socket_path(temp_socket)
         .with_handshake_timeout(Duration::from_secs(5));
     config.working_dir = Some(get_workspace_root());
@@ -76,14 +80,12 @@ fn test_authorized_caller_proc_list_succeeds_with_bounded_results() {
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(20)));
+    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(
+        20,
+    )));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
 
     // Request limit of 5
     let proposal = make_proc_proposal(serde_json::json!({"limit": 5}));
@@ -115,14 +117,12 @@ fn test_default_limit_is_ten_when_parameter_omitted_or_empty() {
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(20)));
+    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(
+        20,
+    )));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
 
     // Empty object parameters {} -> default limit 10
     let proposal1 = make_proc_proposal(serde_json::json!({}));
@@ -156,14 +156,12 @@ fn test_unauthorized_caller_proc_list_denied_provider_count_zero() {
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(10)));
+    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(
+        10,
+    )));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
 
     let proposal = make_proc_proposal(serde_json::json!({"limit": 5}));
     let result = dispatcher.execute_proposal(&caller, &proposal);
@@ -192,14 +190,12 @@ fn test_anonymous_caller_proc_list_denied_provider_count_zero() {
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(10)));
+    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(
+        10,
+    )));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
 
     let proposal = make_proc_proposal(serde_json::json!({}));
     let result = dispatcher.execute_proposal(&anon_caller, &proposal);
@@ -222,14 +218,12 @@ fn test_invalid_limit_rejected_before_provider_execution() {
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(10)));
+    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(
+        10,
+    )));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
 
     let invalid_limits = vec![
         serde_json::json!({"limit": 0}),
@@ -253,7 +247,9 @@ fn test_invalid_limit_rejected_before_provider_execution() {
         match result.outcome {
             CapabilityOutcome::Failure { error } => {
                 assert_eq!(error.code, "PERMISSION_DENIED");
-                assert!(error.message.contains("Parameter or scope validation failed"));
+                assert!(error
+                    .message
+                    .contains("Parameter or scope validation failed"));
             }
             CapabilityOutcome::Success { .. } => panic!("Invalid limit succeeded unexpectedly"),
         }
@@ -268,14 +264,12 @@ fn test_unsupported_parameter_types_rejected_before_provider_execution() {
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(10)));
+    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(
+        10,
+    )));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
 
     let unsupported_types = vec![
         serde_json::json!([1, 2, 3]),
@@ -297,7 +291,9 @@ fn test_unsupported_parameter_types_rejected_before_provider_execution() {
         match result.outcome {
             CapabilityOutcome::Failure { error } => {
                 assert_eq!(error.code, "PERMISSION_DENIED");
-                assert!(error.message.contains("Parameter or scope validation failed"));
+                assert!(error
+                    .message
+                    .contains("Parameter or scope validation failed"));
             }
             CapabilityOutcome::Success { .. } => panic!("Unsupported type succeeded unexpectedly"),
         }
@@ -312,14 +308,12 @@ fn test_unexpected_parameter_rejected_before_provider_execution() {
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(10)));
+    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(
+        10,
+    )));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
 
     let unexpected_params = vec![
         serde_json::json!({"unexpected_key": 123}),
@@ -339,7 +333,9 @@ fn test_unexpected_parameter_rejected_before_provider_execution() {
         match result.outcome {
             CapabilityOutcome::Failure { error } => {
                 assert_eq!(error.code, "PERMISSION_DENIED");
-                assert!(error.message.contains("Parameter or scope validation failed"));
+                assert!(error
+                    .message
+                    .contains("Parameter or scope validation failed"));
             }
             CapabilityOutcome::Success { .. } => panic!("Unexpected param succeeded unexpectedly"),
         }
@@ -355,15 +351,14 @@ fn test_provider_failure_distinguished_from_permission_denied() {
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
     let mock_proc = Arc::new(MockProcessProvider::with_failure(
-        CapabilityExecutionError::new("IO_ERROR", "Failed to read process directory /proc: Permission denied"),
+        CapabilityExecutionError::new(
+            "IO_ERROR",
+            "Failed to read process directory /proc: Permission denied",
+        ),
     ));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
 
     let proposal = make_proc_proposal(serde_json::json!({"limit": 10}));
     let result = dispatcher.execute_proposal(&caller, &proposal);
@@ -390,15 +385,13 @@ fn test_supervisor_enforces_authorization_before_process_execution() {
     let config = SupervisorConfig::default().with_demo_sandbox_path("/tmp/sandbox");
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(5)));
+    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(
+        5,
+    )));
 
     let policy = PolicyEngine::new_mvp(PathBuf::from("/tmp/sandbox"));
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
 
     let mut supervisor = WorkerSupervisor::with_dispatcher(config, dispatcher);
     let caller = CallerIdentity::principal("client-app");
@@ -434,10 +427,15 @@ fn test_real_linux_procfs_provider_reads_real_host_processes() {
     assert_eq!(provider.path(), PathBuf::from("/proc"));
 
     // Request limit of 5
-    let res = provider.list_processes(5).expect("Failed to read host /proc");
+    let res = provider
+        .list_processes(5)
+        .expect("Failed to read host /proc");
     let arr = res.as_array().expect("Expected JSON array");
 
-    assert!(!arr.is_empty(), "Expected at least one running process on Linux host");
+    assert!(
+        !arr.is_empty(),
+        "Expected at least one running process on Linux host"
+    );
     assert!(arr.len() <= 5, "Result length must be <= limit (5)");
 
     let mut prev_pid = 0;
@@ -474,12 +472,8 @@ fn test_authorized_end_to_end_proc_list_request_flow() {
         {"pid": 50, "name": "aurora-ai", "memory_mb": 25},
     ])));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
     let mut supervisor = WorkerSupervisor::with_dispatcher(config, dispatcher);
 
     supervisor.start().expect("Supervisor failed to start");
@@ -502,7 +496,7 @@ fn test_authorized_end_to_end_proc_list_request_flow() {
         turn.response_text
     );
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// End-to-end test proving: untrusted proposal -> policy DENY -> process provider invocation count == 0.
@@ -516,14 +510,12 @@ fn test_unauthorized_end_to_end_proc_list_request_denied_provider_count_zero() {
 
     let mock_cpu = Arc::new(MockCpuProvider::with_success(serde_json::json!({})));
     let mock_mem = Arc::new(MockMemoryProvider::with_success(serde_json::json!({})));
-    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(5)));
+    let mock_proc = Arc::new(MockProcessProvider::with_success(create_sample_processes(
+        5,
+    )));
 
-    let dispatcher = CapabilityDispatcher::new_with_all_providers(
-        policy,
-        mock_cpu,
-        mock_mem,
-        mock_proc.clone(),
-    );
+    let dispatcher =
+        CapabilityDispatcher::new_with_all_providers(policy, mock_cpu, mock_mem, mock_proc.clone());
     let mut supervisor = WorkerSupervisor::with_dispatcher(config, dispatcher);
 
     supervisor.start().expect("Supervisor failed to start");
@@ -542,7 +534,7 @@ fn test_unauthorized_end_to_end_proc_list_request_denied_provider_count_zero() {
     assert_eq!(turn.status, TurnStatus::Error);
     assert!(turn.response_text.contains("PERMISSION_DENIED"));
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }
 
 /// End-to-end test with real Linux /proc provider through live worker.
@@ -569,5 +561,5 @@ fn test_real_procfs_end_to_end_request_flow() {
         turn.response_text
     );
 
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 }

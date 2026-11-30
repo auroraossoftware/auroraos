@@ -1,4 +1,4 @@
-use aurora_ai::{SupervisorConfig, SupervisorError, WorkerStatus, WorkerSupervisor};
+use aurora_ai::{SandboxMode, SupervisorConfig, SupervisorError, WorkerStatus, WorkerSupervisor};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,12 +12,22 @@ fn get_workspace_root() -> PathBuf {
         .unwrap_or(manifest_dir)
 }
 
+fn legacy_python_worker_cmd() -> Vec<String> {
+    vec![
+        "python3".to_string(),
+        "-m".to_string(),
+        "worker.main".to_string(),
+    ]
+}
+
 fn create_test_config(test_name: &str) -> SupervisorConfig {
     let temp_socket = std::env::temp_dir().join(format!(
         "aurora-test-{test_name}-{}.sock",
         std::process::id()
     ));
     SupervisorConfig::default()
+        .with_sandbox_mode(SandboxMode::Permissive)
+        .with_test_legacy_worker_command(legacy_python_worker_cmd())
         .with_socket_path(temp_socket)
         .with_handshake_timeout(Duration::from_secs(5))
 }
@@ -65,7 +75,7 @@ fn test_worker_spawn_connection_and_handshake_success() {
     );
 
     // 5. Clean shutdown reaps worker without resource leaks
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     assert!(!socket_path.exists(), "No socket file created on disk");
 }
 
@@ -74,12 +84,12 @@ fn test_reject_incompatible_protocol_version() {
     let workspace = get_workspace_root();
     let mut config = create_test_config("incompatible_version");
     config.working_dir = Some(workspace);
-    config.worker_command = vec![
+    config.set_test_legacy_worker_command(vec![
         "python3".to_string(),
         "-m".to_string(),
         "worker.main".to_string(),
         "--simulate-incompatible-version".to_string(),
-    ];
+    ]);
 
     let mut supervisor = WorkerSupervisor::new(config);
     let socket_path = supervisor.socket_path().to_path_buf();
@@ -100,7 +110,7 @@ fn test_reject_incompatible_protocol_version() {
     }
 
     // Ensure daemon does not crash and socket is cleaned up
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     assert!(
         !socket_path.exists(),
         "Socket file must be removed after failed start"
@@ -120,7 +130,7 @@ fn test_worker_termination_detected_without_crash() {
     assert_eq!(supervisor.poll_status().unwrap(), WorkerStatus::Running);
 
     // Terminate the worker abruptly using shutdown() simulation
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 
     // Verify polling terminated worker does not panic or crash daemon
     let status = supervisor
@@ -150,7 +160,7 @@ fn test_clean_shutdown_removes_socket_and_reaps_worker() {
     );
 
     // Normal shutdown
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
 
     // Socket still does not exist on disk
     assert!(
@@ -159,7 +169,7 @@ fn test_clean_shutdown_removes_socket_and_reaps_worker() {
     );
 
     // Re-calling shutdown is idempotent
-    supervisor.shutdown();
+    supervisor.shutdown().unwrap();
     assert!(!socket_path.exists());
 }
 

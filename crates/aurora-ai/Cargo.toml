@@ -6,9 +6,12 @@ description = "Central system AI daemon for Aurora OS (lifecycle & supervision)"
 
 [dependencies]
 aurora-protocol = { path = "../aurora-protocol" }
+aurora-worker-launcher = { path = "../aurora-worker-launcher" }
 libc = "0.2"
+async-io = "2"
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 serde_json = "1.0"
+zbus = "5"
 
 [[bench]]
 name = "m8_baselines"

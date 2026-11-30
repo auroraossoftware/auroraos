@@ -21,7 +21,7 @@
 //!      re-arms PDEATHSIG and completes Stage 2 handshake, purges FDs >= 3, restores SIGPIPE, and execs.
 
 use aurora_worker_launcher::caps::{
-    apply_security_locks, get_cap_last_cap, purge_all_capabilities,
+    apply_security_locks, apply_worker_rlimits, get_cap_last_cap, purge_all_capabilities,
     verify_setup_capabilities_effective,
 };
 use aurora_worker_launcher::idmap::configure_default_idmap;
@@ -35,10 +35,14 @@ use aurora_worker_launcher::pdeath::{
 };
 use aurora_worker_launcher::reaper::SignalContext;
 use aurora_worker_launcher::rootfs::{
-    construct_and_pivot_rootfs_with_options, create_unique_sandbox_root, purge_setup_fds,
+    construct_and_pivot_rootfs_with_options, create_unique_sandbox_root, purge_fds_except,
+    purge_setup_fds, validate_sandbox_root,
 };
 use aurora_worker_launcher::seccomp::{assert_single_threaded, install_stage1_filter};
-use aurora_worker_launcher::{LauncherError, ERR_PDEATH_FAILED};
+use aurora_worker_launcher::sync::{
+    write_sync_frame_atomic, SyncMessage, FAILURE_STAGE_EXEC_HANDOFF, FAILURE_STAGE_PRE_READINESS,
+};
+use aurora_worker_launcher::{LauncherError, ERR_EXEC_FAILED, ERR_PDEATH_FAILED};
 use std::env;
 use std::ffi::{CString, OsStr};
 use std::fs;
@@ -50,10 +54,14 @@ struct LauncherConfig {
     strict_mode: bool,
     cgroup_gate_fd: Option<RawFd>,
     gate_ready_fd: Option<RawFd>,
+    sync_fd: Option<RawFd>,
+    boot_ack_fd: Option<RawFd>,
+    sandbox_root: Option<PathBuf>,
     app_dir: Option<PathBuf>,
     probe_exe: Option<PathBuf>,
     probe_args: Vec<String>,
     force_mount_fallback: bool,
+    simulate_exec_failure: bool,
     pdeath_hook: Option<PdeathTestHook>,
 }
 
@@ -75,10 +83,14 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
     let mut strict_mode = true;
     let mut cgroup_gate_fd = None;
     let mut gate_ready_fd = None;
+    let mut sync_fd = None;
+    let mut boot_ack_fd = None;
+    let mut sandbox_root = None;
     let mut app_dir = None;
     let mut probe_exe = None;
     let mut probe_args = Vec::new();
     let mut force_mount_fallback = false;
+    let mut simulate_exec_failure = false;
     let mut pdeath_pause: Option<PdeathPausePoint> = None;
     let mut pdeath_ack_fd: Option<RawFd> = None;
     let mut pdeath_go_fd: Option<RawFd> = None;
@@ -92,6 +104,18 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
             }
             "--gate-ready-fd" => {
                 gate_ready_fd = Some(parse_fd_arg("--gate-ready-fd", args.next())?);
+            }
+            "--sync-fd" => {
+                sync_fd = Some(parse_fd_arg("--sync-fd", args.next())?);
+            }
+            "--boot-ack-fd" => {
+                boot_ack_fd = Some(parse_fd_arg("--boot-ack-fd", args.next())?);
+            }
+            "--sandbox-root" => {
+                let p = args.next().ok_or_else(|| {
+                    LauncherError::InvalidArgs("Missing path for --sandbox-root".to_string())
+                })?;
+                sandbox_root = Some(PathBuf::from(p));
             }
             "--app-dir" => {
                 let p = args.next().ok_or_else(|| {
@@ -115,6 +139,9 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
             }
             "--test-force-mount-fallback" => {
                 force_mount_fallback = true;
+            }
+            "--test-simulate-exec-failure" => {
+                simulate_exec_failure = true;
             }
             "--test-pdeath-pause" => {
                 let s = args.next().ok_or_else(|| {
@@ -148,6 +175,7 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
     }
 
     if (force_mount_fallback
+        || simulate_exec_failure
         || pdeath_pause.is_some()
         || pdeath_ack_fd.is_some()
         || pdeath_go_fd.is_some())
@@ -175,35 +203,98 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
         cgroup_gate_fd = Some(4);
     }
 
+    for (name, opt_fd) in [("--sync-fd", sync_fd), ("--boot-ack-fd", boot_ack_fd)] {
+        if let Some(fd) = opt_fd {
+            if fd < 3 || (6..=9).contains(&fd) {
+                return Err(LauncherError::InvalidArgs(format!(
+                    "{name} ({fd}) must be >= 3 and must not overlap reserved pdeath FDs 6..=9"
+                )));
+            }
+            if Some(fd) == cgroup_gate_fd {
+                return Err(LauncherError::InvalidArgs(format!(
+                    "{name} ({fd}) must not overlap --cgroup-gate-fd"
+                )));
+            }
+        }
+    }
+    if sync_fd.is_some() && sync_fd == boot_ack_fd {
+        return Err(LauncherError::InvalidArgs(
+            "--sync-fd and --boot-ack-fd must be distinct descriptors".to_string(),
+        ));
+    }
+
     Ok(LauncherConfig {
         strict_mode,
         cgroup_gate_fd,
         gate_ready_fd,
+        sync_fd,
+        boot_ack_fd,
+        sandbox_root,
         app_dir,
         probe_exe,
         probe_args,
         force_mount_fallback,
+        simulate_exec_failure,
         pdeath_hook,
     })
 }
 
-/// Redirects FD 1 (stdout) to `/dev/null` in production worker mode.
-fn redirect_stdout_dev_null() -> Result<(), LauncherError> {
+/// Redirects an explicit target FD (`1` for stdout or `2` for parent stderr close) to `/dev/null`.
+fn redirect_fd_to_dev_null(target_fd: RawFd) -> Result<(), LauncherError> {
     let dev_null = CString::new("/dev/null").map_err(|e| LauncherError::Io(e.into()))?;
     let fd = unsafe { libc::open(dev_null.as_ptr(), libc::O_WRONLY) };
     if fd < 0 {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         return Err(LauncherError::Os("open(/dev/null, O_WRONLY)", errno));
     }
-    if fd != 1 {
-        let ret = unsafe { libc::dup2(fd, 1) };
+    if fd != target_fd {
+        let ret = unsafe { libc::dup2(fd, target_fd) };
         unsafe { libc::close(fd) };
         if ret < 0 {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            return Err(LauncherError::Os("dup2(/dev/null, 1)", errno));
+            return Err(LauncherError::Os("dup2(/dev/null)", errno));
         }
     }
     Ok(())
+}
+
+/// Closes an optional file descriptor if present.
+fn close_fd_opt(opt_fd: Option<RawFd>) {
+    if let Some(fd) = opt_fd {
+        unsafe { libc::close(fd) };
+    }
+}
+
+/// Emits a terminal `SANDBOX_FAILED` frame (if `sync_fd` is set) and exits the worker child immediately.
+fn fail_child_sync(
+    sync_fd: Option<RawFd>,
+    err_code: i32,
+    failure_stage: u8,
+    os_errno: i32,
+    msg: &str,
+) -> ! {
+    if let Some(fd) = sync_fd {
+        let _ = write_sync_frame_atomic(
+            fd,
+            &SyncMessage::SandboxFailed {
+                err_code: err_code as u32,
+                failure_stage,
+                os_errno,
+                diagnostic: msg.to_string(),
+            },
+        );
+        unsafe { libc::close(fd) };
+    }
+    eprintln!("aurora-worker-child: {msg}");
+    unsafe { libc::_exit(err_code) };
+}
+
+fn error_os_errno(err: &LauncherError) -> i32 {
+    match err {
+        LauncherError::Os(_, errno) => *errno,
+        LauncherError::Io(e) => e.raw_os_error().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 fn handle_launcher_handshake_result(
@@ -294,7 +385,7 @@ fn main() {
 
     // 4. Redirect stdout (FD 1) to /dev/null unless running in controlled Phase 1 test-probe mode
     if config.probe_exe.is_none() {
-        if let Err(e) = redirect_stdout_dev_null() {
+        if let Err(e) = redirect_fd_to_dev_null(1) {
             eprintln!("aurora-worker-launcher: stdout redirect failed: {e}");
             process::exit(e.exit_code());
         }
@@ -325,13 +416,22 @@ fn main() {
         process::exit(e.exit_code());
     }
 
-    // 8. Create unique sandbox root mountpoint on host so launcher can clean it up post-exit
-    let sandbox_host_dir = match create_unique_sandbox_root() {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!("aurora-worker-launcher: sandbox root creation failed: {e}");
-            process::exit(e.exit_code());
-        }
+    // 8. Validate supervisor-supplied --sandbox-root or fall back to mkdtemp in standalone Phase 1/2 tests
+    let sandbox_host_dir = match config.sandbox_root.as_deref() {
+        Some(dir) => match validate_sandbox_root(dir) {
+            Ok(valid) => valid,
+            Err(e) => {
+                eprintln!("aurora-worker-launcher: invalid --sandbox-root: {e}");
+                process::exit(e.exit_code());
+            }
+        },
+        None => match create_unique_sandbox_root() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("aurora-worker-launcher: sandbox root creation failed: {e}");
+                process::exit(e.exit_code());
+            }
+        },
     };
 
     // 9. Establish parent-death synchronization pipes (staged >= 10, relocated to 6..=9)
@@ -357,10 +457,17 @@ fn main() {
         // --- LAUNCHER PARENT PROCESS ---
         PdeathLauncher::close_child_ends();
 
-        // Close worker-side IPC stream (FD 0) reference post-fork
+        // Close worker-side IPC stream (FD 0), inherited stderr write-end (FD 2 -> /dev/null),
+        // and boot-ack pipe write end immediately post-fork so only the worker holds them.
         unsafe {
             libc::close(0);
         }
+        if redirect_fd_to_dev_null(2).is_err() {
+            unsafe {
+                libc::close(2);
+            }
+        }
+        close_fd_opt(config.boot_ack_fd);
 
         // Release child-only hook descriptors in launcher if hook belongs to child
         let launcher_hook = config
@@ -376,11 +483,36 @@ fn main() {
             });
 
         let sfd = signal_ctx.raw_fd();
+        let mut sync_fd_closed = false;
 
-        // Stage 1: Early liveness handshake before child begins setup
-        match pdeath_launcher.handshake_early(sfd, child_pid, launcher_hook) {
+        // Stage 1: Await TOKEN_EARLY_ARMED from blocked child, then emit WORKER_FORKED(Pw) and
+        // close parent FD 3 strictly BEFORE releasing child via TOKEN_EARLY_CONTINUE.
+        let early_res =
+            pdeath_launcher.handshake_early_with_on_armed(sfd, child_pid, launcher_hook, || {
+                if let Some(fd) = config.sync_fd {
+                    let msg = SyncMessage::WorkerForked {
+                        worker_pid: child_pid as u32,
+                    };
+                    let res = write_sync_frame_atomic(fd, &msg);
+                    unsafe { libc::close(fd) };
+                    sync_fd_closed = true;
+                    if let Err(e) = res {
+                        return Err(LauncherError::PdeathSync(format!(
+                            "Failed writing WORKER_FORKED on sync_fd: {e}"
+                        )));
+                    }
+                }
+                Ok(())
+            });
+
+        match early_res {
             Ok(HandshakeOutcome::Completed) => {}
             other => {
+                // Pre-barrier failure before TOKEN_EARLY_ARMED (or WORKER_FORKED write failure):
+                // ensure parent FD 3 is closed without releasing child, then terminate/reap child.
+                if !sync_fd_closed {
+                    close_fd_opt(config.sync_fd);
+                }
                 if let Some(h) = launcher_hook {
                     h.close_fds();
                 }
@@ -407,6 +539,7 @@ fn main() {
         signal_ctx.proxy_reap_and_mirror(child_pid, &sandbox_host_dir);
     } else {
         // --- WORKER CHILD PROCESS (PID 1 in ns) ---
+        // Pre-barrier phase: NEVER write to FD 3 before TOKEN_EARLY_CONTINUE releases us.
         PdeathChild::close_launcher_ends();
 
         let child_hook = config
@@ -425,56 +558,63 @@ fn main() {
         if let Some(h) = child_hook {
             if let Err(e) = h.trigger(PdeathPausePoint::BeforeFirstPdeathsig) {
                 eprintln!("aurora-worker-child: pre-pdeathsig test hook failed: {e}");
-                process::exit(e.exit_code());
+                unsafe { libc::_exit(e.exit_code()) };
             }
         }
 
         // 1. Install PR_SET_PDEATHSIG(SIGKILL) immediately after fork, before mountns or rootfs
         if let Err(e) = install_pdeathsig_sigkill() {
             eprintln!("aurora-worker-child: initial PR_SET_PDEATHSIG failed: {e}");
-            process::exit(ERR_PDEATH_FAILED);
+            unsafe { libc::_exit(ERR_PDEATH_FAILED) };
         }
 
         // Restore default signal handling and unblock all signals (closes signalfd >= 10)
         // so launcher-forwarded SIGTERM kills child promptly during early setup/handshake.
         if let Err(e) = signal_ctx.restore_for_child() {
             eprintln!("aurora-worker-child: signal restore failed: {e}");
-            process::exit(e.exit_code());
+            unsafe { libc::_exit(e.exit_code()) };
         }
 
         if let Some(h) = child_hook {
             if let Err(e) = h.trigger(PdeathPausePoint::AfterFirstPdeathsig) {
                 eprintln!("aurora-worker-child: post-pdeathsig test hook failed: {e}");
-                process::exit(e.exit_code());
+                unsafe { libc::_exit(e.exit_code()) };
             }
         }
 
-        // 2. Stage 1 early parent-liveness handshake before mount namespace / rootfs setup
+        // 2. Stage 1 internal post-fork barrier: emit TOKEN_EARLY_ARMED and block on TOKEN_EARLY_CONTINUE
         if let Err(e) = pdeath_child.early_arm_and_handshake(child_hook) {
             eprintln!("aurora-worker-child: early pdeath handshake failed: {e}");
-            process::exit(e.exit_code());
+            unsafe { libc::_exit(e.exit_code()) };
         }
 
         if let Some(h) = child_hook {
             h.close_fds();
         }
 
-        // Capture cap_last_cap before pivot_root + procfs subset=pid hides /proc/sys
+        // --- POST-BARRIER PHASE (Parent has emitted WORKER_FORKED and closed parent FD 3) ---
         let cap_last_cap = get_cap_last_cap();
 
-        // Unshare independent mount namespace with private propagation
         if let Err(e) = unshare_mount_ns() {
-            eprintln!("aurora-worker-child: mountns unshare failed: {e}");
-            process::exit(e.exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("mountns unshare failed: {e}"),
+            );
         }
 
-        // Verify setup capabilities remain effective before rootfs construction
         if let Err(e) = verify_setup_capabilities_effective() {
-            eprintln!("aurora-worker-child: setup caps missing: {e}");
-            process::exit(e.exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("setup caps missing: {e}"),
+            );
         }
 
-        // Construct minimal rootfs, procfs subset=pid, pivot_root, and purge FDs >= 10
         if let Err(e) = construct_and_pivot_rootfs_with_options(
             config.strict_mode,
             &sandbox_host_dir,
@@ -482,57 +622,146 @@ fn main() {
             config.probe_exe.as_deref(),
             config.force_mount_fallback,
         ) {
-            eprintln!("aurora-worker-child: rootfs construction failed: {e}");
-            process::exit(e.exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("rootfs construction failed: {e}"),
+            );
         }
 
-        // Purge all 5 capability sets with CAP_SETPCAP dropped last
         if let Err(e) = purge_all_capabilities(cap_last_cap) {
-            eprintln!("aurora-worker-child: capability purge failed: {e}");
-            process::exit(e.exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("capability purge failed: {e}"),
+            );
         }
 
-        // Apply permanent security locks (NoNewPrivs, Dumpable=0) and verify pre-exec
         if let Err(e) = apply_security_locks() {
-            eprintln!("aurora-worker-child: security locks failed: {e}");
-            process::exit(e.exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("security locks failed: {e}"),
+            );
         }
 
-        // 3. Stage 2 authoritative re-arm of PR_SET_PDEATHSIG(SIGKILL) and final handshake (closes FDs 7, 8)
         if let Err(e) = pdeath_child.arm_and_handshake() {
-            eprintln!("aurora-worker-child: pdeath handshake failed: {e}");
-            process::exit(e.exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("pdeath handshake failed: {e}"),
+            );
         }
 
-        // Explicitly close any remaining unintended inherited descriptors >= 3 before execve
-        purge_setup_fds(3);
+        // Selectively prune FDs >= 3, preserving only explicit --sync-fd and --boot-ack-fd
+        if config.sync_fd.is_some() || config.boot_ack_fd.is_some() {
+            let mut preserve = [0 as RawFd; 2];
+            let mut count = 0;
+            if let Some(fd) = config.sync_fd {
+                preserve[count] = fd;
+                count += 1;
+            }
+            if let Some(fd) = config.boot_ack_fd {
+                // Ensure boot_ack_fd remains open across execve (clear FD_CLOEXEC)
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+                preserve[count] = fd;
+                count += 1;
+            }
+            purge_fds_except(3, &preserve[..count]);
+        } else {
+            purge_setup_fds(3);
+        }
 
-        // Restore SIGPIPE to SIG_DFL immediately before execve
+        // Apply supplementary worker-child POSIX resource limits strictly after FD pruning
+        if let Err(e) = apply_worker_rlimits() {
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("worker rlimit failed: {e}"),
+            );
+        }
+
         if let Err(e) = SignalContext::restore_sigpipe_default() {
-            eprintln!("aurora-worker-child: {e}");
-            process::exit(e.exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("{e}"),
+            );
         }
 
-        // 4. Assert single-threaded state immediately before Landlock enforcement
         if let Err(e) = assert_single_threaded("pre-landlock confinement") {
-            eprintln!("aurora-worker-child: {e}");
-            process::exit(e.exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("{e}"),
+            );
         }
 
-        // 5. Apply version-aware Landlock ruleset (closes all temporary path/ruleset FDs)
-        if let Err(e) = apply_landlock(config.probe_exe.is_some()) {
-            eprintln!("aurora-worker-child: landlock enforcement failed: {e}");
-            process::exit(e.exit_code());
-        }
+        let landlock_spec = match apply_landlock(config.probe_exe.is_some()) {
+            Ok(spec) => spec,
+            Err(e) => {
+                fail_child_sync(
+                    config.sync_fd,
+                    e.exit_code(),
+                    FAILURE_STAGE_PRE_READINESS,
+                    error_os_errno(&e),
+                    &format!("landlock enforcement failed: {e}"),
+                );
+            }
+        };
 
-        // 6. Install Seccomp Stage 1 filter (also verifies single-threaded state + NoNewPrivs)
         if let Err(e) = install_stage1_filter() {
-            eprintln!("aurora-worker-child: seccomp stage 1 failed: {e}");
-            process::exit(e.exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                e.exit_code(),
+                FAILURE_STAGE_PRE_READINESS,
+                error_os_errno(&e),
+                &format!("seccomp stage 1 failed: {e}"),
+            );
         }
 
-        // Determine executable path inside sandbox
-        let exec_path = if config.probe_exe.is_some() {
+        // Set FD_CLOEXEC on sync_fd strictly before SANDBOX_READY and execve()
+        if let Some(fd) = config.sync_fd {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                fail_child_sync(
+                    config.sync_fd,
+                    ERR_EXEC_FAILED,
+                    FAILURE_STAGE_PRE_READINESS,
+                    errno,
+                    &format!("fcntl(sync_fd, F_SETFD, FD_CLOEXEC) failed: errno {errno}"),
+                );
+            }
+            if let Err(e) = write_sync_frame_atomic(
+                fd,
+                &SyncMessage::SandboxReady {
+                    status_code: 0,
+                    landlock_abi: landlock_spec.abi,
+                },
+            ) {
+                unsafe { libc::close(fd) };
+                eprintln!("aurora-worker-child: failed writing SANDBOX_READY: {e}");
+                unsafe { libc::_exit(ERR_EXEC_FAILED) };
+            }
+        }
+
+        let exec_path = if config.simulate_exec_failure {
+            "/probe_bin/nonexistent_probe_target"
+        } else if config.probe_exe.is_some() {
             "/probe_bin/probe_target"
         } else {
             "/usr/bin/python3"
@@ -540,16 +769,25 @@ fn main() {
 
         let mut exec_args = Vec::new();
         let Ok(exec_c) = CString::new(exec_path) else {
-            process::exit(LauncherError::ExecFailed("invalid exec path".to_string()).exit_code());
+            fail_child_sync(
+                config.sync_fd,
+                ERR_EXEC_FAILED,
+                FAILURE_STAGE_EXEC_HANDOFF,
+                libc::EINVAL,
+                "invalid exec path",
+            );
         };
         exec_args.push(exec_c.clone());
         for arg in &config.probe_args {
             match CString::new(arg.as_str()) {
                 Ok(c) => exec_args.push(c),
                 Err(_) => {
-                    process::exit(
-                        LauncherError::ExecFailed("arg contains interior NUL".to_string())
-                            .exit_code(),
+                    fail_child_sync(
+                        config.sync_fd,
+                        ERR_EXEC_FAILED,
+                        FAILURE_STAGE_EXEC_HANDOFF,
+                        libc::EINVAL,
+                        "arg contains interior NUL",
                     );
                 }
             }
@@ -571,8 +809,14 @@ fn main() {
             libc::execve(exec_c.as_ptr(), exec_argv.as_ptr(), envp.as_ptr());
         }
 
+        // execve failed: FD_CLOEXEC did not run, so FD 3 remains open for terminal SANDBOX_FAILED
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        eprintln!("aurora-worker-child: execve failed for {exec_path}: errno {errno}");
-        process::exit(LauncherError::ExecFailed(format!("errno {errno}")).exit_code());
+        fail_child_sync(
+            config.sync_fd,
+            ERR_EXEC_FAILED,
+            FAILURE_STAGE_EXEC_HANDOFF,
+            errno,
+            &format!("execve failed for {exec_path}: errno {errno}"),
+        );
     }
 }
