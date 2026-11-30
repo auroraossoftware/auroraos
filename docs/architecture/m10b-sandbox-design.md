@@ -68,7 +68,7 @@ Aurora OS formally adopts **Option C: Hybrid Native Rust Trusted Launcher + Syst
 |  |   +-------------------------------------------------------------------------+   |  |
 |  |   |                        Python AI Worker (PID 1)                         |   |  |
 |  |   |   Invocation: python3 -I -S -B /app/worker/bootstrap.py                 |   |  |
-|  |   |   IPC: Pre-connected Unix socketpair stream (FD 3)                      |   |  |
+|  |   |   IPC: Pre-connected Unix socketpair stream (FD 0)                      |   |  |
 |  |   +-------------------------------------------------------------------------+   |  |
 |  +---------------------------------------------------------------------------------+  |
 +---------------------------------------------------------------------------------------+
@@ -118,7 +118,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **WorkerSupervisor** | `crates/aurora-ai` (Rust) | Host namespace | Manages IPC socketpair, establishes cgroup scopes, executes shutdown escalation ladder, manages lazy recovery and backoff. |
 | **Trusted Launcher** | `crates/aurora-worker-launcher` (Rust) | Host PID ns; Unprivileged User ns | Establishes namespaces, configures rootfs, applies Landlock & Seccomp Stage 1, forks worker, acts as reaper proxy, mirrors exit codes. |
-| **Worker Process** | `/usr/bin/python3` (Python/C) | Confined PID ns (PID 1) | Runs trusted bootstrap, applies Seccomp Stage 2 (`aurora_seal`), registers SIGTERM handler, processes IPC requests over FD 3. |
+| **Worker Process** | `/usr/bin/python3` (Python/C) | Confined PID ns (PID 1) | Runs trusted bootstrap, applies Seccomp Stage 2 (`aurora_seal`), registers SIGTERM handler, processes IPC requests over FD 0. |
 
 ### 3.2 Proxy Reaping and Exit Code Mirroring
 The launcher process remains alive for the entire duration of the worker session as a lightweight, unprivileged reaper proxy:
@@ -146,48 +146,55 @@ sequenceDiagram
     participant C as Worker Child (PID 1)
     participant P as Python Worker
 
-    S->>L: fork() & execve("aurora-worker-launcher")
+    Note over S: Create pipes (sync FD 3, gate FD 4, boot_ack FD 5, stderr FD 2) & 0700 host sandbox_root
+    S->>L: fork() & execve("aurora-worker-launcher", --sandbox-root, --sync-fd 3, --cgroup-gate-fd 4, --boot-ack-fd 5)
+    Note over S: Capture pidfd_l = pidfd_open(Pl); start dedicated stderr reader thread on log_r
     Note over L: Phase 1: Parent-Death Init & Stderr Redirect
     L->>L: prctl(PR_SET_PDEATHSIG, SIGKILL) targeting Supervisor
     L->>L: Assert getppid() == supervisor_pid
-    L->>L: Redirect FD 1 to /dev/null, FD 2 to stderr log pipe
+    L->>L: Redirect FD 1 to /dev/null (prod); FD 2 is bounded stderr pipe write end (log_w)
     
     Note over L: Phase 2: Cgroup Attachment Gate
     L->>L: Read 1 byte from FD 4 (gate_read)
-    Note over S: Supervisor attaches Pl to cgroup scope via D-Bus
+    Note over S: Supervisor places Pl in systemd scope (StartTransientUnit + JobRemoved) or delegated cgroup & verifies limits
     S->>L: Write 0x01 (GATE_CONTINUE) to gate_write
     L->>L: Close FD 4 (gate_read)
 
     Note over L: Phase 3: Intermediate Setup & PID NS Creation
     L->>L: unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS)
-    L->>L: Write "deny" to /proc/self/setgroups
-    L->>L: Write uid_map and gid_map (map host UID/GID to container UID/GID 1000)
-    L->>L: mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)
-    L->>L: Assemble sandbox_root tmpfs and read-only bind mounts
+    L->>L: Write uid_map, "deny" to setgroups, gid_map (UID/GID 1000)
+    L->>L: Validate supervisor-supplied --sandbox-root
     L->>L: unshare(CLONE_NEWPID)
-    L->>L: Create pdeath pipe pairs (c2l and l2c)
-    L->>C: fork() -> Worker Child born as PID 1
+    L->>L: Create pdeath pipe pairs (c2l and l2c on FDs 6..=9)
+    L->>C: fork() -> Worker Child born as PID 1 (host PID Pw)
 
-    Note over L: Phase 4: Launcher Cleanup & Handshake
-    L->>L: close(0) (Drop worker-side IPC socket reference immediately!)
-    L->>L: close(3) (sync_write), close(5) (boot_ack_write)
-    L->>L: Read TOKEN_ARMED (0x01) from child on c2l_r; close c2l_r
-    L->>C: Write TOKEN_CONTINUE (0x02) to child on l2c_w; close l2c_w
-    L->>L: Launcher enters waitpid(Pw) proxy loop
+    Note over L,C: Phase 4: Internal Post-Fork Barrier & FD 3 Parent Handoff
+    C->>C: Close launcher ends (6, 9); arm PDEATHSIG, restore signals, emit TOKEN_EARLY_ARMED (7), block on read(8)
+    L->>L: Close child pdeath ends (7, 8), close FD 0, close FD 2 log_w (redirect to /dev/null), close FD 5
+    L->>L: Wait for TOKEN_EARLY_ARMED (6) (on EOF/invalid: no WORKER_FORKED, no release, close FD 3, reap & exit)
+    L->>S: Single atomic write WORKER_FORKED(Pw) (12B) on FD 3 (sync_write)
+    L->>L: Close FD 3 (sync_write) strictly before releasing child
+    L->>L: Send TOKEN_EARLY_CONTINUE (9) -> releases blocked child
+    S->>S: Open pidfd_w = pidfd_open(Pw), verify PPid==Pl, record starttime_w & fdinfo (pidfd_l/pidfd_w live)
+    L->>L: Complete Stage 2 pdeath handshake, then enter waitpid(Pw) proxy loop
 
     Note over C: Phase 5: Confinement, Pivot & Execve
     C->>C: unshare(CLONE_NEWNS) -> independent mount namespace
-    C->>C: Mount private /proc (subset=pid)
-    C->>C: pivot_root(sandbox_root, put_old) & umount2(put_old, MNT_DETACH)
+    C->>C: Assemble rootfs, RO bind mounts, private /proc (subset=pid), pivot_root & MNT_DETACH
     C->>C: close_range(10, UINT_MAX, 0) -> Purge setup dirfds (>= 10)
-    C->>C: Strip capabilities, set NoNewPrivs(1), Dumpable(0)
-    C->>C: prctl(PR_SET_PDEATHSIG, SIGKILL) targeting Launcher
-    C->>L: Write TOKEN_ARMED (0x01) on c2l_w; close c2l_w
-    C->>C: Read TOKEN_CONTINUE (0x02) on l2c_r; close l2c_r
-    C->>C: Apply Landlock ABI v4 & Seccomp Stage 1
-    C->>S: Write 0x00000000 (SANDBOX_READY) to FD 3 (sync_write)
+    C->>C: Strip caps, NoNewPrivs(1), Dumpable(0), MDWE, re-arm PDEATHSIG & Stage 2 handshake
+    C->>C: Selectively close unexpected FDs >= 3 (retain FD 3 sync_write & FD 5 boot_ack_write; FD 2 log_w stays open)
+    C->>C: Apply child RLIMITs (CORE=0, NOFILE=64, FSIZE=100M); set FD_CLOEXEC on FD 3
+    C->>C: Apply Landlock & Seccomp Stage 1 (on error: atomic SANDBOX_FAILED[stage=0x01] + _exit)
+    C->>S: Single atomic write SANDBOX_READY (16B) on FD 3 (sync_write)
     C->>P: execve("/usr/bin/python3", ["python3", "-I", "-S", "-B", "/app/worker/bootstrap.py"])
-    Note over S: FD 3 closed via O_CLOEXEC -> sync_read gets EOF
+    alt Successful execve()
+        Note over S: Kernel closes FD 3 via FD_CLOEXEC -> sync_read gets 0-byte EOF immediately after SANDBOX_READY; verify pidfd_w + /proc/<Pw>/status
+    else Failed execve() (FD_CLOEXEC did not run)
+        C->>C: Capture errno; retain open FD 3
+        C->>S: Single atomic write terminal SANDBOX_FAILED[stage=0x02 EXEC_HANDOFF, err_code=78, os_errno] on FD 3
+        C->>C: _exit(ERR_EXEC_FAILED = 78) -> kernel closes FD 3 -> EOF; Supervisor classifies as startup failure
+    end
 ```
 
 ---
@@ -263,7 +270,7 @@ Inside the worker child's private mount namespace:
 1. **Private Mount Propagation**:
    `mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)`.
 2. **Root Tmpfs Creation**:
-   Mount a fresh, private tmpfs at `/tmp/aurora_root_XXXXXX`:
+   Mount a fresh, private tmpfs at the supervisor-supplied `--sandbox-root` host directory (created by `WorkerSupervisor` with `0700` permissions under `$XDG_RUNTIME_DIR/aurora-ai` or `std::env::temp_dir()`, validated by the launcher via `symlink_metadata()` as an owned, empty, non-symlink directory; standalone launcher test invocations fall back to `mkdtemp("/tmp/aurora_root_XXXXXX")` if `--sandbox-root` is omitted):
    `mount("tmpfs", sandbox_root, "tmpfs", MS_NODEV | MS_NOSUID, "size=64M,mode=0755")`.
 3. **Directory Skeleton**:
    Create mount points: `/usr`, `/lib`, `/lib64`, `/bin`, `/dev`, `/proc`, `/tmp`, `/app`, `/put_old`.
@@ -511,62 +518,96 @@ sys.exit(worker.main.main())
 
 The table below tracks every file descriptor across all seven lifecycle stages:
 
-| FD # | Underlying Resource | Owning Process | `O_CLOEXEC` | Purpose | Exact Closure Stage |
+| FD # | Underlying Resource | Owning Process | `FD_CLOEXEC` | Purpose | Exact Closure Stage |
 | :---: | :--- | :--- | :---: | :--- | :--- |
-| **0** | `sp_worker` (IPC Socket) | Supervisor $\to$ Launcher $\to$ Child | No | Worker-side bidirectional IPC socket | **Launcher**: Closed immediately post-fork.<br>**Python**: Duplicated to FD 3, then FD 0 redirected to `/dev/null`. |
+| **0** | `sp_worker` (IPC Socket) | Supervisor $\to$ Launcher $\to$ Child | No | Worker-side bidirectional IPC socket | **Launcher**: Closed immediately post-fork.<br>**Python**: Duplicated via `socket.fromfd(0, ...)`, then FD 0 redirected to `/dev/null`. |
 | **0** | `/dev/null` (Read-only) | Python Steady State | No | Safe stdin replacement sink | Retained for lifetime of worker. |
-| **1** | `/dev/null` (Write-only) | Launcher $\to$ Child $\to$ Python | No | Standard output sink | Retained for lifetime of worker. |
-| **2** | Stderr Log Pipe (`log_w`) | Launcher $\to$ Child $\to$ Python | No | Bounded asynchronous stderr pipe | Retained for lifetime of worker. |
-| **3** | `sync_write` (Sync Pipe) | Launcher $\to$ Child | **Yes** | Signals `SANDBOX_READY` (0x00000000) | **Launcher**: Closed immediately post-fork.<br>**Child**: Closed by kernel automatically on `execve`. |
-| **3** | `sp_worker` (Active IPC) | Python Steady State | **Yes** | Active worker IPC stream socket | Duplicated from FD 0 during Python initialization; closed upon worker exit. |
-| **4** | `gate_read` (Cgroup Gate) | Launcher | **Yes** | Awaits cgroup attachment confirmation | **Launcher**: Closed immediately after reading token `0x01` (prior to namespace unsharing). |
-| **5** | `boot_ack_write` | Child $\to$ Python Bootstrap | No | Positively acknowledges Python bootstrap entry | **Launcher**: Closed immediately post-fork.<br>**Python**: Closed by `bootstrap.py` immediately after writing byte `0x02`. |
-| **6** | `c2l_r` (`pdeath_c2l` Read) | Launcher | **Yes** | Awaits `TOKEN_ARMED` (0x01) from child | **Launcher**: Closed immediately upon receiving `TOKEN_ARMED`. |
-| **7** | `c2l_w` (`pdeath_c2l` Write)| Child | **Yes** | Sends `TOKEN_ARMED` (0x01) to launcher | **Launcher**: Closed immediately post-fork.<br>**Child**: Closed immediately after writing token. |
-| **8** | `l2c_r` (`pdeath_l2c` Read) | Child | **Yes** | Awaits `TOKEN_CONTINUE` (0x02) from launcher| **Launcher**: Closed immediately post-fork.<br>**Child**: Closed immediately upon receiving token. |
-| **9** | `l2c_w` (`pdeath_l2c` Write)| Launcher | **Yes** | Sends `TOKEN_CONTINUE` (0x02) to child | **Launcher**: Closed immediately after writing token.<br>**Child**: Closed immediately post-fork. |
-| **$\ge$ 10** | Intermediate setup dirfds | Launcher / Child | **Yes** | Mount scaffolding / pivot_root setup | Explicitly closed before `pivot_root`; purged via `close_range(10, UINT_MAX, 0)`. |
+| **1** | `/dev/null` (Write-only) | Launcher $\to$ Child $\to$ Python | No | Standard output sink (stdout preserved only in controlled Phase 1/2 `--test-probe-exe` runs) | Retained for lifetime of worker. |
+| **2** | Stderr Log Pipe (`log_w`) | Launcher $\to$ Child $\to$ Python | No | Bounded non-terminal stderr pipe | **Supervisor**: Drops parent copy of `log_w` immediately after spawn; owns sole `log_r` read end in dedicated reader thread.<br>**Launcher**: Closes inherited `log_w` immediately post-fork (replaces FD 2 with `/dev/null` via `dup3`/`dup2`) so no launcher descriptor keeps the pipe alive.<br>**Child / Python**: Retains FD 2 `log_w` as sole active write end; worker death closes all write ends, delivering immediate EOF so reader thread joins deterministically. |
+| **3** | `sync_write` (Sync Pipe) | Launcher $\to$ Child | **Two-hop** (`No` $\to$ `Yes`) | Bounded binary sync frames (`WORKER_FORKED`, `SANDBOX_READY`, `SANDBOX_FAILED`) | **Launcher**: Atomically writes `WORKER_FORKED(Pw)` then closes immediately post-fork **before** releasing the child.<br>**Child**: Blocked pre-barrier; sets `FD_CLOEXEC` pre-`SANDBOX_READY`; on successful `execve()`, kernel closes FD 3 via `FD_CLOEXEC`. On failed `execve()`, FD 3 remains open, child writes one terminal `SANDBOX_FAILED` (exec stage + `errno`), and `_exit(78)` closes FD 3. |
+| **4** | `gate_read` (Cgroup Gate) | Launcher | Cleared for launcher; closed pre-fork | Awaits cgroup attachment confirmation | **Launcher**: Closed immediately after reading `GATE_CONTINUE` (`0x01`) (prior to namespace unsharing). |
+| **5** | `boot_ack_write` | Child $\to$ Python Bootstrap | No | Positively acknowledges Python bootstrap entry (`0x02`) | **Launcher**: Closed immediately post-fork.<br>**Python**: Closed by Phase 4 `bootstrap.py` (or Phase 3 test harness) immediately after writing `0x02`. |
+| **6** | `c2l_r` (`pdeath_c2l` Read) | Launcher | **Yes** | Awaits `TOKEN_EARLY_ARMED` / `TOKEN_ARMED` from child | **Launcher**: Closed immediately after Stage 2 handshake. |
+| **7** | `c2l_w` (`pdeath_c2l` Write)| Child | **Yes** | Sends `TOKEN_EARLY_ARMED` / `TOKEN_ARMED` to launcher | **Launcher**: Closed immediately post-fork.<br>**Child**: Closed immediately after Stage 2 handshake. |
+| **8** | `l2c_r` (`pdeath_l2c` Read) | Child | **Yes** | Awaits `TOKEN_EARLY_CONTINUE` / `TOKEN_CONTINUE` from launcher| **Launcher**: Closed immediately post-fork.<br>**Child**: Closed immediately after Stage 2 handshake. |
+| **9** | `l2c_w` (`pdeath_l2c` Write)| Launcher | **Yes** | Sends `TOKEN_EARLY_CONTINUE` / `TOKEN_CONTINUE` to child | **Launcher**: Closed immediately after Stage 2 handshake.<br>**Child**: Closed immediately post-fork. |
+| **$\ge$ 10** | Setup dirfds / `signalfd` | Launcher / Child | **Yes** | Mount scaffolding / launcher signal loop | Closed in child (`restore_for_child` / `close_range(10, UINT_MAX, 0)`) prior to confinement. |
 
-### 14.1 Inherited Host-FD Elimination Protocol
-Landlock does not retroactively revoke access to open descriptors. To eliminate host descriptor leakage:
-1. All directory descriptors used during mount operations are closed.
-2. In the worker child, immediately after `pivot_root`, `chdir("/")`, and `umount2("/put_old", MNT_DETACH)`, setup descriptors 10 and above are no longer needed. The child executes:
-   `close_range(10, UINT_MAX, 0);`
-   This purges all intermediate setup descriptors ($\ge 10$) while preserving the required low descriptors: FD 0 (IPC socket), FD 1 (`/dev/null`), FD 2 (stderr log pipe), FD 3 (`sync_write`), FD 5 (`boot_ack_write`), and FD 6–9 (parent-death synchronization pipes).
-3. Subsequent descriptor closures occur deterministically:
-   - **FD 4** (`gate_read`) is closed by the launcher immediately after cgroup gate completion (prior to namespace unsharing).
-   - **FD 6–9** (`pdeath` pipes) are closed immediately after parent-death synchronization completes.
-   - **FD 3** (`sync_write`) is closed automatically through `O_CLOEXEC` during successful Python `execve`.
-   - **FD 5** (`boot_ack_write`) is closed by `bootstrap.py` immediately after the Python bootstrap acknowledgement (`os.close(5)`).
-4. The child asserts via `/proc/self/fd/` that no unapproved descriptors remain open. Steady-state Python retains strictly FD 0, 1, 2, and 3. If any extraneous descriptor exists, the child terminates immediately via `_exit(EXIT_FAILURE)`.
+*Note on Steady-State IPC FD Number*: `worker/main.py` receives the IPC socket on **FD 0**, duplicates it via `socket.fromfd(0, ...)` (which receives the lowest free FD—typically FD 3 once `sync_write` closed on `execve`, or another FD `>= 3` if earlier descriptors were opened), and redirects FD 0 to `/dev/null`. Protocol logic must never assume `socket.fromfd(0, ...)` necessarily yields FD 3.
+
+### 14.1 Inherited Host-FD Elimination Protocol, FD 2 Lifecycle & Two-Hop `FD_CLOEXEC`
+Landlock does not retroactively revoke access to open descriptors. To eliminate host descriptor leakage and prevent pipe-lifetime hangs across both `execve()` boundaries:
+1. **Supervisor `pre_exec` Inheritance**: `WorkerSupervisor` creates `sync_pipe`, `gate_pipe`, `boot_ack_pipe`, and `stderr_pipe` with `O_CLOEXEC`, drops parent-side child copies immediately after `Command::spawn()`, moves `stderr_pipe` read end (`log_r`) into a dedicated worker-scoped `std::thread` reader, and in `pre_exec` duplicates child ends onto FDs `2, 3, 4, 5` (alongside `sp_worker` on FD 0) while clearing `FD_CLOEXEC` on FDs `3, 4, 5` for `execve(aurora-worker-launcher)`.
+2. **Pre-Fork Gate & Immediate Post-Fork Launcher Closure (FD 0, FD 2, FD 3, FD 5)**: The launcher consumes and closes FD 4 (`gate_read`) before unsharing namespaces or forking. Immediately after `fork()`, the launcher parent closes FD 0 (`sp_worker`), closes its inherited FD 2 (`log_w` pipe write end, atomically replacing FD 2 with `/dev/null` via `dup2`/`dup3` so no launcher descriptor keeps `stderr_pipe` artificially alive), and closes FD 5 (`boot_ack_write`). Upon receiving `TOKEN_EARLY_ARMED` from the child on `c2l_r` (`FD 6`), the launcher parent atomically writes `WORKER_FORKED(Pw)` on FD 3 and closes FD 3 (`sync_write`) **before releasing the child** via `TOKEN_EARLY_CONTINUE` (`FD 9`) (if early-arm fails, it closes FD 3 without emitting `WORKER_FORKED` and reaps the child).
+3. **Child Setup Purge (`>= 10`) & Selective Low-FD Purge**: After `pivot_root`, `chdir("/")`, and `umount2("/put_old", MNT_DETACH)`, the child runs `close_range(10, UINT_MAX, 0)`. After `pdeath` Stage 2 closes FDs `6..=9`, the child selectively closes every remaining descriptor `>= 3` except explicitly configured `--sync-fd` (`3`) and `--boot-ack-fd` (`5`) while retaining FD 2 (`log_w`) as the sole worker-side stderr write end (when neither sync/ack flag is passed, e.g., Phase 1/2 `--test-probe-exe`, it purges all FDs `>= 3`).
+4. **Two-Hop `FD_CLOEXEC` on FD 3 & FD 2 EOF Guarantee**: Before emitting `SANDBOX_READY` and calling `execve()`, the child sets `FD_CLOEXEC` on FD 3 (`fcntl(sync_fd, F_SETFD, FD_CLOEXEC)`) while leaving FD 2 and FD 5 without `FD_CLOEXEC`. On **successful `execve()`**, the kernel atomically closes FD 3 (delivering `0`-byte EOF directly after `SANDBOX_READY`), while FD 5 passes to Phase 4 `bootstrap.py` (which writes `0x02` and calls `os.close(5)`). On **failed `execve()`**, `FD_CLOEXEC` does not execute, so the child captures `errno`, emits one terminal `SANDBOX_FAILED` (`stage = EXEC_HANDOFF`), and calls `_exit(ERR_EXEC_FAILED)` (which closes FD 3). Steady-state Python retains strictly FD `0` (`/dev/null`), FD `1` (`/dev/null`), FD `2` (sole `log_w` copy), and the duplicated IPC socket descriptor; any worker termination closes all worker-side write ends so the stderr reader observes EOF and joins deterministically.
+
+### 14.2 Internal FD 3 Post-Fork Barrier & Atomic Framing Semantics
+Because FD 3 has two sequential writers (launcher parent `WORKER_FORKED(Pw)`, then worker child `SANDBOX_READY` / `SANDBOX_FAILED`), an **internal-only** launcher parent-child barrier over the Stage 1 `pdeath` pipes (`FDs 6..=9`, never exposed to or bypassable by the supervisor) strictly serializes access:
+1. **Immediate Post-Fork Child Block**: Immediately after `fork()`, the child closes launcher pipe ends (`FD 6`, `FD 9`), arms `PR_SET_PDEATHSIG(SIGKILL)`, restores signal dispositions, writes `TOKEN_EARLY_ARMED` (`FD 7`, `c2l_w`), and blocks in `read(FD 8, l2c_r)` awaiting `TOKEN_EARLY_CONTINUE`. The child performs **zero** sandbox construction and **never writes to FD 3** prior to barrier release.
+2. **Pre-Barrier Failure Sequence (Why Child Exit Alone Does Not Yield FD 3 EOF)**: While the child has not passed `TOKEN_EARLY_ARMED`, the **launcher parent still holds its FD 3 write end open**, so an early child exit alone does **not** deliver supervisor-visible EOF on FD 3. Instead, the required pre-barrier failure sequence is:
+   1. Child fails before emitting `TOKEN_EARLY_ARMED` (logging diagnostic context to FD 2 and exiting/dying).
+   2. Launcher parent detects `c2l_r` (`FD 6`) early-arm EOF (`POLLHUP`), invalid data, or `SIGCHLD` for the child.
+   3. Launcher parent does **not** emit `WORKER_FORKED(Pw)` on FD 3.
+   4. Launcher parent does **not** release the child (`TOKEN_EARLY_CONTINUE` is never sent).
+   5. Launcher parent explicitly closes its FD 3 (`sync_write`) write end, terminates (if still alive) and reaps the failed child (`waitpid(Pw)`), cleans up `--sandbox-root`, and exits non-zero.
+   6. Only after both child and parent ends of FD 3 are closed does the supervisor receive `0`-byte `EOF` on FD 3 without any valid frame (`WORKER_FORKED` / `SANDBOX_READY`) and classify it as a **startup failure** — strictly distinct from **successful `execve` EOF**, which is accepted **only** immediately following `SANDBOX_READY` when no `SANDBOX_FAILED` frame follows.
+3. **Parent Atomic Emit & FD 3 Closure Prior to Release**: On receiving valid `TOKEN_EARLY_ARMED`, the launcher parent writes `WORKER_FORKED(Pw)` on FD 3 in one atomic write and closes parent FD 3 **before** sending `TOKEN_EARLY_CONTINUE` on `l2c_w` (`FD 9`) to release the child. If writing `WORKER_FORKED` fails, the parent does not send `TOKEN_EARLY_CONTINUE`, closes FD 3, kills/reaps `Pw`, cleans up `--sandbox-root`, and exits non-zero.
+4. **Child Confinement, Readiness & Dual `execve()` Outcomes**:
+   Unblocked by `TOKEN_EARLY_CONTINUE`, the child completes rootfs construction, capability purge, security locks, Stage 2 `pdeath`, selective FD pruning, child `RLIMIT_*`, Landlock ABI v4, and Seccomp Stage 1. If any post-barrier pre-exec confinement step fails, it emits `SANDBOX_FAILED` (`failure_stage = 0x01` `PRE_READINESS`) and calls `_exit(err_code)`. Otherwise, it sets `FD_CLOEXEC` on FD 3, atomically emits `SANDBOX_READY`, and calls `execve()`:
+   - **Successful `execve()`**: The kernel closes FD 3 atomically through `FD_CLOEXEC`. `WorkerSupervisor` observes immediate `0`-byte `EOF` after `SANDBOX_READY` with no intervening frames — this is the successful exec handoff (Milestone 2).
+   - **Failed `execve()`**: Because `execve()` returned with an error, `FD_CLOEXEC` did **not** close FD 3. The child captures `errno`, writes one terminal `SANDBOX_FAILED` frame identifying the failure as `exec`-stage (`failure_stage = 0x02` `EXEC_HANDOFF`, `err_code = ERR_EXEC_FAILED` (`78`), `os_errno = errno`, diagnostic string), and calls `_exit(ERR_EXEC_FAILED)` (closing FD 3 and returning `78` to `Pl` for exit-code mirroring). The supervisor **must** classify this as a startup failure and never as a successful handoff.
+5. **Structured `SANDBOX_FAILED` Payload, Atomic Writes & Reader State Machine**:
+   - **Maximum Frame Size vs. `PIPE_BUF`**: Fixed `8`-byte frame header + `<= 518`-byte payload yields a maximum complete frame length of **`526` bytes** (`12` B `WORKER_FORKED`, `16` B `SANDBOX_READY`, `20..=526` B `SANDBOX_FAILED`). Specifically, `SANDBOX_FAILED` packs within `<= 518` bytes: `err_code: u32` (`4` B BE) + `failure_stage: u8` (`1` B: `0x01` `PRE_READINESS`, `0x02` `EXEC_HANDOFF`) + `reserved_flags: u8` (`1` B = `0x00`) + `os_errno: i32` (`4` B BE; captured `execve` `errno` for stage `0x02`, or OS `errno`/`0` for stage `0x01`) + `diag_len: u16` (`2` B BE, max `506`) + UTF-8 diagnostic bytes (`<= 506` B). Complete frames (`<= 526` B) fit within a single atomic Linux kernel pipe write (`PIPE_BUF = 4096` bytes; compile-time asserted `MAX_SYNC_FRAME_BYTES <= 4096`).
+   - **Single Contiguous Write, `EINTR` & Partial Writes**: Each sender formats the entire frame into a stack `[u8; 526]` buffer and issues one blocking `write(2)` syscall. `EINTR` before any byte is written is retried; any partial write (`0 <= n < frame_len`), `EPIPE`, or other I/O error **fails closed immediately** without emitting fragmented follow-up writes (parent kills/reaps `Pw` and exits non-zero; child logs to FD 2 and `_exit()`s).
+   - **Permitted Reader State-Machine Transitions**:
+     `WorkerSupervisor` reads complete frames within the bounded startup deadline (tolerating `EINTR` and chunked `read()` boundaries) and permits **strictly three** terminal sequences:
+     1. `WORKER_FORKED(Pw)` $\to$ `SANDBOX_FAILED(stage=0x01)` ($\to$ `EOF`): pre-readiness confinement failure $\to$ **startup failure**.
+     2. `WORKER_FORKED(Pw)` $\to$ `SANDBOX_READY` $\to$ immediate `0`-byte `EOF`: kernel closed FD 3 via `FD_CLOEXEC` with no `SANDBOX_FAILED` frame $\to$ **successful exec handoff (Milestone 2)**.
+     3. `WORKER_FORKED(Pw)` $\to$ `SANDBOX_READY` $\to$ `SANDBOX_FAILED(stage=0x02, err_code=78, os_errno)` $\to$ `0`-byte `EOF`: post-`READY` `execve()` failure $\to$ **startup failure** (never successful handoff).
+     All other inputs and transitions **fail closed**: `EOF` before `SANDBOX_READY` (including unframed `0`-byte `EOF`), unknown `magic`/`version`/`msg_type`/`failure_stage`, stage mismatch (`stage=0x02` before `READY` or `stage=0x01` after `READY`), duplicate `WORKER_FORKED`, duplicate `SANDBOX_READY`, duplicate `SANDBOX_FAILED`, any frame after `SANDBOX_FAILED`, trailing non-EOF bytes, `payload_len > 518`, length mismatches, truncated frames, or timeouts. `SANDBOX_FAILED` is never interpreted as a successful handoff.
 
 ---
 
 ## 15. Cgroup v2 and Systemd Integration
 
-### 15.1 Production Desktop Integration: Systemd D-Bus
-In standard Linux environments, `WorkerSupervisor` attaches the launcher process ($P_{launch}$) into a systemd transient scope via D-Bus:
-1. `WorkerSupervisor` spawns `aurora-worker-launcher` ($P_{launch}$).
-2. Connects to `org.freedesktop.systemd1` on the user session bus.
-3. Invokes `StartTransientUnit`:
-   - `Name`: `"aurora-worker-" + Pl + ".scope"`
+### 15.1 Production Desktop Integration: Systemd D-Bus (`systemd >= 253`)
+In systemd-managed Linux environments (`systemd >= 253` required for `OOMPolicy=kill` on transient scopes), `WorkerSupervisor` attaches the paused launcher process ($P_{launch}$) into a systemd transient scope via the user session D-Bus (`org.freedesktop.systemd1`) using `zbus`:
+1. Subscribe to `org.freedesktop.systemd1.Manager.JobRemoved` signals **before** creating the scope.
+2. Invoke `StartTransientUnit`:
+   - `Name`: `"aurora-worker-" + supervisor_pid + "-" + generation + "-" + Pl + ".scope"` (generation-scoped to prevent unit collisions on PID reuse)
    - `Mode`: `"fail"`
-   - `Properties`:
-     - `("PIDs", [Pl])`
-     - `("MemoryMax", 536870912)` (512 MiB)
-     - `("TasksMax", 32)`
-     - `("CPUQuota", 100%)`
-     - `("Delegate", false)`
+   - `Properties` (`a(sv)`):
+     - `("PIDs", [Pl])` (`au` — places $P_{launch}$ into the scope at unit creation)
+     - `("MemoryMax", 536_870_912u64)` (`t` — 512 MiB default)
+     - `("MemorySwapMax", 0u64)` (`t` — disable swap spillover)
+     - `("CPUQuotaPerSecUSec", 1_000_000u64)` (`t` — 100% of 1 CPU core; computed as `(quota_us * 1_000_000) / period_us`. **`CPUQuota` must NOT be sent as a D-Bus property.**)
+     - `("CPUQuotaPeriodUSec", 100_000u64)` (`t` — included when explicitly configured)
+     - `("TasksMax", 32u64)` (`t` — all kernel tasks/TIDs)
+     - `("OOMPolicy", "kill")` (`s` — terminates the complete worker cgroup on OOM; systemd $\ge 253$)
+     - `("CollectMode", "inactive-or-failed")` (`s`)
+     - `("Delegate", false)` (`b`)
+3. Capture the returned job object path, wait for the matching `JobRemoved` signal, and require `result == "done"`.
+4. Verify `/proc/<Pl>/cgroup` matches the scope's `ControlGroup` and verify `cgroup.controllers` (`cpu`, `memory`, `pids`) and configured kernel limits before releasing FD 4.
+5. On teardown, capture exit/OOM state (`memory.events` / unit state) before unit collection, call `StopUnit` (awaiting `JobRemoved`) if still active, call `ResetFailedUnit` if failed, and handle `NoSuchUnit` cleanly when already unloaded.
+
+**`zbus = "5"` Thread, Blocking API & FD Accounting**:
+- **Not Thread-Free**: Using `zbus = "5"` with default `async-io` and `blocking-api` features (without `tokio`) creates:
+  1. **1 per-connection `internal_executor` background thread** spawned when `zbus::blocking::Connection` connects (`socket-reader` & signal/keepalive task driver; terminated when that `Connection` and its internal clones drop).
+  2. **1 process-global `"async-io"` reactor background thread** and its constant singleton reactor FDs (`epoll`, wake `eventfd`, `timerfd`, plus bounded one-time `blocking` pool helper if invoked), initialized once process-wide and never multiplied per restart.
+  3. **1 persistent `O_CLOEXEC` D-Bus Unix domain socket FD** held open for the lifetime of the `Connection` (never inherited across `Command::spawn()` into `aurora-worker-launcher`).
+- **Ownership, Pinning & Shutdown**: `WorkerSupervisor` (pinned via `owner_thread_id`, `!Send + !Sync`) creates and owns the single lazily initialized `SystemdCgroupBackend` `Connection` and invokes every supervisor operation and `Command::spawn()` strictly on `owner_thread_id`. Calling `zbus::blocking` methods executes `block_on` synchronously on `owner_thread_id` while the background executor/reactor threads drive socket I/O. The single `Connection` is reused across all worker restarts (zero per-restart connection churn) and deterministically closed/dropped (after draining unit cleanup and dropping active proxies/signal iterators) during `WorkerSupervisor::shutdown()` and `Drop`. Post-initialization daemon overhead therefore stabilizes at a constant bounded baseline across arbitrary restart cycles.
 
 ### 15.2 Delegated Subtree Management
-If Aurora OS runs within a delegated user slice (`Delegate=yes`), the supervisor writes directly to `cgroup.procs` under `/sys/fs/cgroup/aurora.slice/worker-<Pl>/cgroup.procs`, respecting systemd's single-writer rule.
+When systemd D-Bus is unavailable (or `systemd < 253`), if Aurora OS runs within a writable delegated cgroup v2 subtree, `WorkerSupervisor` discovers and validates its delegation boundary via explicit `SupervisorConfig::delegated_cgroup_root` or `/proc/self/cgroup` (confirming `cgroup2fs`, `cpu`/`memory`/`pids` availability, and write permissions). Respecting cgroup v2's no-internal-processes rule, if the non-root delegated parent contains internal processes, `aurora-ai` moves itself into a dedicated `supervisor` leaf before enabling `+cpu +memory +pids` in the parent's `cgroup.subtree_control`. Per-generation worker cgroups (`aurora-worker-<supervisor_pid>-<generation>-<Pl>`) configure `memory.max`, `memory.swap.max`, `memory.oom.group=1`, `cpu.max`, and `pids.max`, receive $P_{launch}$ via `cgroup.procs`, and are verified before releasing FD 4. Respecting systemd's single-writer rule, direct cgroup writes are strictly prohibited on systemd-owned scopes and never escape the delegated subtree. On teardown after `waitpid(Pl)`, the supervisor verifies `cgroup.events` (`populated 0`, invoking `cgroup.kill` if supported and tasks remain) and removes only the per-generation worker cgroup via `rmdir`, surfacing cleanup failures.
 
 ### 15.3 The Startup Gate Handshake
-The launcher **must not fork the Python worker** until cgroup attachment is confirmed:
-1. Launcher pauses at startup gate: `read(gate_read_fd, &token, 1)`.
-2. Supervisor attaches $P_{launch}$ to the scope via D-Bus and verifies that `/sys/fs/cgroup/.../cgroup.controllers` has active controllers.
-3. Supervisor writes `0x01` (`GATE_CONTINUE`) to `gate_write`.
-4. Launcher receives the token, closes `gate_read_fd`, and proceeds to fork the worker child. The worker child automatically inherits the cgroup constraints from its parent.
+The launcher **must not unshare namespaces or fork the Python worker** until cgroup attachment is confirmed:
+1. Supervisor creates pipes and `0700` `--sandbox-root`, spawns $P_{launch}$ with FD 4 open (gate closed).
+2. Launcher arms `PR_SET_PDEATHSIG(SIGKILL)`, initializes `signalfd`, and pauses on `read(gate_read_fd, &token, 1)`.
+3. Supervisor creates/configures the systemd scope or delegated cgroup, places $P_{launch}$ inside it, and verifies `/proc/<Pl>/cgroup`, active controllers, and limit files.
+4. Only after verification succeeds does supervisor write `0x01` (`GATE_CONTINUE`) to `gate_write`. Any error, missing controller, or timeout aborts without writing `0x01` (closing `gate_write` triggers `POLLHUP` $\to$ `ERR_CGROUP_GATE_MISSING`, or supervisor sends `SIGTERM`/`SIGKILL` and cleans up).
+5. Launcher receives `0x01`, closes `gate_read_fd`, and proceeds to namespaces and `fork()`. The worker child inherits the verified cgroup constraints from birth.
 
 ---
 
@@ -576,20 +617,19 @@ Aurora OS supports two operational sandbox modes:
 
 | Security Mode | Trigger Condition | Cgroup v2 | Procfs `subset=pid` | Fallback Controls | Failure Action |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **`strict`** (Production) | Production default; systemd present | **Mandatory** | **Mandatory** | None | Refuses startup (`SANDBOX_CGROUP_UNAVAILABLE` or `ERR_PROCFS_SUBSET_PID_UNSUPPORTED`). |
-| **`permissive`** (Development) | Container / non-systemd environments | Optional | Masking Fallback | POSIX `RLIMIT_CORE=0`, `RLIMIT_NOFILE=64`, `RLIMIT_FSIZE=100M`, tmpfs 128M | Logs warning; continues execution under degraded isolation. |
+| **`strict`** (Production) | Production default (`systemd >= 253` or valid delegated subtree) | **Mandatory** | **Mandatory** | Supplementary worker-child POSIX `RLIMIT_*` | Refuses startup (`SANDBOX_CGROUP_UNAVAILABLE` or `ERR_PROCFS_SUBSET_PID_UNSUPPORTED`); never auto-degrades to permissive. |
+| **`permissive`** (Development) | Explicit opt-in for container / non-cgroup environments | Optional | Masking Fallback | Phase 1/2 kernel confinement remains active + child POSIX `RLIMIT_CORE=0`, `RLIMIT_NOFILE=64`, `RLIMIT_FSIZE=100M`, tmpfs 128M | Logs warning; tracks `WorkerStatus::RunningDegradedIsolation`. |
 
-*Explicit Limitation*: Permissive mode lacks per-worker aggregate memory containment, CPU scheduling shares, and task-count limits. It does not provide equivalent protection to strict mode.
+*Explicit Limitation*: Permissive mode lacks per-worker aggregate memory containment, CPU scheduling shares, and task-count limits, while retaining all Phase 1 and Phase 2 namespace, rootfs, capability, MDWE, Landlock, and Seccomp confinement. It does not provide equivalent resource-exhaustion protection to strict mode.
 
 ---
 
 ## 17. Resource Defaults and Assumptions
 
-- **`memory.max = 512M`**: Enforces a hard physical and kernel memory ceiling. Memory pressure triggers cgroup OOM termination of the sandboxed worker without impacting `aurora-ai`.
+- **`memory.max = 512M` & `memory.swap.max = 0`**: Enforces a hard physical/kernel memory ceiling with zero swap spillover; `memory.oom.group = 1` (`OOMPolicy=kill`) terminates the complete worker cgroup on OOM without impacting `aurora-ai`.
 - **`pids.max = 32`**: In cgroup v2, `pids.max` limits **all kernel tasks (TIDs)**, including threads. This accommodates 1 launcher thread, 1 Python main thread, and up to 30 worker/math threads (e.g. OpenBLAS).
-- **`cpu.max = 100000 100000`**: Caps CPU bandwidth to 100% of 1 CPU core.
-- **`RLIMIT_CORE = 0`**: Prevents core dumps from leaking model weights or memory state.
-- **`RLIMIT_FSIZE = 100M`**: Restricts individual file creation size.
+- **`cpu.max = 100000 100000`**: Caps CPU bandwidth to 100% of 1 CPU core (`CPUQuotaPerSecUSec = 1_000_000` over D-Bus).
+- **`RLIMIT_CORE = 0`, `RLIMIT_NOFILE = 64`, `RLIMIT_FSIZE = 100M`**: Applied solely to the confined worker child after FD pruning and immediately before `execve()` as supplementary safeguards (never before launcher setup/FD cleanup, and never as substitutes for cgroup containment).
 - **Tmpfs Quota (`size=128M`)**: Bounds aggregate disk consumption across scratch storage.
 
 ---
@@ -651,17 +691,28 @@ sequenceDiagram
     participant C as Worker Child
     participant P as Python Worker
 
-    S->>L: spawn(launcher) with gate_pipe, sync_pipe, boot_ack_pipe
-    Note over S,L: Event 0: Cgroup Gate passed (Launcher Pl attached)
-    L->>C: fork() worker child Pc
-    Note over C: C completes namespaces, pivot_root, landlock, seccomp
-    C->>S: Event 1: Write 0x00000000 (SANDBOX_READY) on FD 3 (sync_write)
+    S->>L: spawn(launcher) with --sandbox-root, gate_pipe, sync_pipe, boot_ack_pipe
+    Note over S: Open pidfd_l = pidfd_open(Pl); start joined FD 2 stderr reader thread
+    Note over S,L: Event 0: Cgroup Gate passed (Launcher Pl attached & verified)
+    L->>C: fork() worker child Pw (PID 1 in ns); C emits TOKEN_EARLY_ARMED (7) & blocks on read(8)
+    Note over L: Close FD 0, FD 2 log_w (/dev/null), FD 5; await TOKEN_EARLY_ARMED (6) (fail -> close FD 3, reap)
+    L->>S: Atomic WORKER_FORKED(Pw) on FD 3 & close FD 3 strictly before releasing C
+    L->>C: Send TOKEN_EARLY_CONTINUE (9) to release internal post-fork barrier
+    S->>S: Bind pidfd_w = pidfd_open(Pw), verify PPid==Pl, record starttime_w & fdinfo (pidfd_l/pidfd_w live)
+    Note over C: C completes namespaces, pivot_root, caps, locks, FD pruning, rlimits, Landlock, Seccomp Stage 1
+    C->>S: Event 1: Set FD_CLOEXEC on FD 3 & atomic SANDBOX_READY frame on FD 3
     C->>P: execve("/usr/bin/python3", ...)
-    Note over S: Event 2: sync_read receives EOF (FD 3 closed via O_CLOEXEC)
-    P->>S: Event 2b: Write 0x02 (BOOTSTRAP_ENTERED) on FD 5 (boot_ack)
-    P->>P: Close FD 5, apply Stage 2 Seccomp, register SIGTERM handler
-    P->>S: Event 3: HandshakeResponse over FD 3 IPC stream
-    Note over S: Worker is fully operational and Ready for turns
+    alt Successful execve()
+        Note over S: Event 2: sync_read receives immediate 0-byte EOF (FD 3 closed via FD_CLOEXEC); verify pidfd_w + starttime_w + /proc/<Pw>/status
+        P->>S: Event 2b: Write 0x02 (BOOTSTRAP_ENTERED) on FD 5 (boot_ack)
+        P->>P: Close FD 5, PR_SET_DUMPABLE(0), Stage 2 Seccomp, SIGTERM handler
+        P->>S: Event 3: HandshakeResponse over FD 0-inherited IPC stream
+        Note over S: Worker is fully operational and Ready for turns
+    else Failed execve() (FD 3 remains open)
+        C->>S: Terminal SANDBOX_FAILED(stage=0x02 EXEC_HANDOFF, err_code=78, os_errno, diag) on FD 3
+        C->>C: _exit(78) -> kernel closes FD 3 -> EOF
+        Note over S: Supervisor rejects startup cleanly (ExecFailed); Pl mirrors exit 78 & cleans up
+    end
 ```
 
 ### 19.2 Preserved M9 Shutdown Escalation Ladder
@@ -680,19 +731,28 @@ sequenceDiagram
 The sandbox strictly preserves the [ADR-003](../decisions/0003-socketpair-ipc-transport.md) transport:
 1. **Anonymous Socketpair**: Established via `socketpair(AF_UNIX, SOCK_STREAM, 0)`.
 2. **Immediate Launcher Closure**: The launcher closes its copy of FD 0 post-fork, ensuring the Python worker is the sole possessor of the worker-side endpoint.
-3. **Descriptor Duplication & Redirection**: In `worker/main.py`, FD 0 is duplicated to FD 3 via `socket.fromfd(0, ...)` and FD 0 is redirected to `/dev/null`.
+3. **Descriptor Duplication & Redirection**: In `worker/main.py`, the IPC socket inherited on FD 0 is duplicated via `socket.fromfd(0, ...)` (without assuming a fixed target FD number) and FD 0 is redirected to `/dev/null`.
 4. **Framing Limit**: Strict 512 KiB framing is preserved. Excess data triggers immediate connection closure.
 
 ---
 
 ## 21. Verification and Failure-Handling Architecture
 
-1. **Procfs Independent Verification**:
-   `WorkerSupervisor` verifies `/proc/<Pl>/status` and `/proc/<Pw>/status` to confirm `NoNewPrivs: 1` and `Seccomp: 2`.
+1. **Pidfd-Anchored Procfs Verification & PID-Reuse Proof (`Pw` vs. `Pl`)**:
+   The launcher proxy (`Pl`) stays in the host namespace and does **not** apply `NoNewPrivs` or Seccomp to itself; only the confined worker child (`Pw`) enforces Phase 1/2 confinement. Numeric PIDs alone are **never** treated as permanent identities, and `pidfd_l` liveness alone does **not** prove `Pl` has not already reaped `Pw` (for example in the brief window before `Pl` calls `_exit`). Instead, identity protection against PID reuse rests on the following eight-step invariant proof (requiring zero additional descriptors or supervisor handshakes):
+   1. `Pl` is anchored by supervisor-owned `pidfd_l = pidfd_open(Pl, 0)` opened immediately after `Command::spawn()` while `WorkerSupervisor` holds `Child` un-reaped (preventing PID reuse of `Pl`).
+   2. `WORKER_FORKED(Pw)` is emitted strictly by the trusted launcher parent `Pl` on FD 3.
+   3. **Single-Worker-Per-Generation Invariant**: Each `aurora-worker-launcher` process generation executes `fork()` exactly once (`main.rs`), creating **at most one** worker child (`Pw`), and never spawns another child process during that generation.
+   4. Upon reading `WORKER_FORKED(Pw)`, `WorkerSupervisor` opens `pidfd_w = pidfd_open(Pw, 0)` for the reported host PID.
+   5. `WorkerSupervisor` reads `/proc/<Pw>/status` and verifies **`PPid == Pl`** (alongside `Pid == Pw` and `Tgid == Pw`).
+   6. `WorkerSupervisor` records `starttime_w` from `/proc/<Pw>/stat` (field 22) and validates `/proc/self/fdinfo/<pidfd_w>` binds `Pid: <Pw>`.
+   7. `WorkerSupervisor` checks `poll(pidfd_l, POLLIN, 0) == 0` and `poll(pidfd_w, POLLIN, 0) == 0` both around and immediately after the procfs inspection in Steps 4–6.
+   8. All subsequent verification (`NoNewPrivs: 1`, `Seccomp: 2`, `/proc/<Pw>/cgroup` after Event 2) remains anchored to `pidfd_w` and `starttime_w`, re-checking `poll(pidfd_w, POLLIN, 0) == 0`, matching `starttime_w`, and matching `fdinfo` before and after procfs reads.
+   - **Why PID Reuse Cannot Defeat This Check**: Suppose original `Pw` exited, was reaped (by `Pl` prior to exiting, or by an ancestor after `Pl` died), and an unrelated process `X` reused numeric PID `Pw`. Because `WorkerSupervisor` owns un-reaped `Child` and Step 7 verifies `pidfd_l` is still live, `Pl` is the live original launcher; and by invariant (3), original `Pl` never created any child other than `Pw`. Any unrelated process `X` reusing PID `Pw` was spawned by a different parent and therefore has `PPid != Pl`, failing Step 5. Furthermore, Step 7 confirms `pidfd_w` stayed continuously live across Steps 4–6, proving numeric `Pw` was not recycled between `pidfd_open(Pw, 0)` and capturing `PPid`/`starttime_w`. Afterward, `pidfd_w` and `starttime_w` distinguish the original child from any later process reclaiming PID `Pw` (`POLLIN` on `pidfd_w` or `starttime_w` mismatch always fails closed).
 2. **Exit Code Propagation**:
    The launcher mirrors the worker's exit code, preserving supervisor crash detection and lazy restart.
-3. **Structured Diagnostics**:
-   If sandbox setup fails pre-exec, the child writes an error code and diagnostic string to `sync_write` before exiting, enabling actionable host logging.
+3. **Bounded Binary Sync Protocol & Atomic Frame Semantics**:
+   FD 3 carries single-write atomic fixed-header binary frames (`magic = 0x4153`, `version = 0x01`, `msg_type` in `{WORKER_FORKED, SANDBOX_READY, SANDBOX_FAILED}`, `payload_len <= 518`, max complete frame `526 <= 4096` Linux `PIPE_BUF`) strictly ordered by the internal parent-child barrier (Section 14.2). `SANDBOX_FAILED` carries `err_code`, `failure_stage` (`0x01` `PRE_READINESS`, `0x02` `EXEC_HANDOFF`), `os_errno`, and bounded diagnostics (`<= 506` B). If `execve()` fails after `SANDBOX_READY`, `FD_CLOEXEC` does not close FD 3, so the child emits one terminal `SANDBOX_FAILED(stage=0x02, err_code=78, os_errno)` and exits `78`. Only `WORKER_FORKED -> SANDBOX_FAILED`, `WORKER_FORKED -> SANDBOX_READY -> EOF`, and `WORKER_FORKED -> SANDBOX_READY -> SANDBOX_FAILED(EXEC_HANDOFF) -> EOF` are permitted; all other frames/EOF sequences fail closed, and `SANDBOX_FAILED` never counts as a successful handoff.
 
 ---
 
@@ -704,14 +764,14 @@ This matrix maps the approved design to the ten formal requirements established 
 | :--- | :--- | :--- |
 | **SEC-REQ-01: Pre-Execution Confinement & Trusted Launcher** | Standalone native Rust launcher applies user/net/mount/PID namespaces, Landlock, and Seccomp Stage 1 before `execve()`. | Sync pipe Event 1 (`SANDBOX_READY`) written before `execve()`. |
 | **SEC-REQ-02: Filesystem Whitelisting & Partitioning** | `pivot_root` into private tmpfs root; read-only bind mounts (`/usr`, `/lib`, `/lib64`, `/app`); 128M scratch tmpfs (`noexec`); Landlock ABI v4 ruleset (with v5/v6/v8 awareness); procfs `subset=pid`. | Writes outside `/tmp` fail with `EROFS`/`EACCES`; execution from `/tmp` fails with `EACCES`. Direct reads of `/proc/stat` return `ENOENT`. |
-| **SEC-REQ-03: Inherited Descriptor Hygiene & Leak Prevention** | `close_range(10, UINT_MAX, 0)` eliminates setup descriptors; staged closure of FDs 3, 4, 5, 6–9; FD 0 closed in launcher post-fork; FD 1 redirected to `/dev/null`; FD 2 redirected to bounded non-terminal pipe; `SCM_RIGHTS` blocked. | FD table verified across all 7 lifecycle phases; terminal `TIOCSTI` injection eliminated. |
+| **SEC-REQ-03: Inherited Descriptor Hygiene & Leak Prevention** | `close_range(10, UINT_MAX, 0)` eliminates setup descriptors; selective low-FD pruning + two-hop `FD_CLOEXEC` across FDs 3, 4, 5, 6–9; FD 0, FD 2 (`log_w`), FD 3 (post-`WORKER_FORKED`), and FD 5 closed in launcher post-fork; FD 1 redirected to `/dev/null`; worker retains sole FD 2 `log_w` drained to EOF by joined reader thread; `SCM_RIGHTS` blocked. | FD table verified across all lifecycle phases; terminal `TIOCSTI` injection eliminated; FD 2 closes immediately on worker death. |
 | **SEC-REQ-04: Network Disconnection by Default** | Private network namespace (`CLONE_NEWNET`) with loopback DOWN; Seccomp blocks `SYS_socket` and `SYS_socketpair`; Landlock restricts TCP bind/connect. | `socket(AF_INET, ...)` returns `EPERM`; network unreachable. |
 | **SEC-REQ-05: System Call Filtering (Seccomp-BPF)** | Two-stage Seccomp + MDWE: Stage 1 blocks `clone3` (ENOSYS), enforces `CLONE_THREAD`, blocks `io_uring`, `memfd_create`, `shmget`, `shmat`, `shmctl`, `pkey_mprotect`, `pkey_alloc`, `ptrace`, `bpf`, `process_vm_writev`, `process_vm_readv`, and `userfaultfd`, restricts `SYS_seccomp` to `SECCOMP_SET_MODE_FILTER` + `SECCOMP_FILTER_FLAG_TSYNC` (while keeping `SYS_fcntl` allowed), and allows `PR_GET_MDWE` (`PR_SET_MDWE` denied); Stage 2 permanently seals `execve`/`execveat` with `TSYNC` post-bootstrap. | Audit architecture verified (`AUDIT_ARCH_X86_64`); x32 ABI rejected; `execve` triggers `SECCOMP_RET_KILL_PROCESS`; MDWE (`PR_GET_MDWE == 1`), `memfd_create`/`shm*`/`pkey_*`/`ptrace`/`bpf`/`process_vm_*`/`userfaultfd` `EPERM`, and `SYS_seccomp` flag restrictions verified. |
-| **SEC-REQ-06: Resource Limits & Cgroup v2 Control** | Systemd D-Bus transient scope attaches launcher before worker fork (`memory.max=512M`, `pids.max=32`, `cpu.max=100%`); fallback rlimits (`RLIMIT_CORE=0`, `RLIMIT_NOFILE=64`, `RLIMIT_FSIZE=100M`). | Memory exhaustion triggers clean cgroup OOM termination without affecting daemon. |
+| **SEC-REQ-06: Resource Limits & Cgroup v2 Control** | Systemd D-Bus transient scope (`systemd >= 253`) or delegated cgroup v2 subtree attaches launcher before worker fork (`memory.max=512M`, `memory.swap.max=0`, `memory.oom.group=1`/`OOMPolicy=kill`, `pids.max=32`, `cpu.max=100%` / `CPUQuotaPerSecUSec=1_000_000`); supplementary child rlimits (`RLIMIT_CORE=0`, `RLIMIT_NOFILE=64`, `RLIMIT_FSIZE=100M`). | Memory exhaustion triggers clean cgroup OOM termination without affecting daemon. |
 | **SEC-REQ-07: Process Isolation & Non-Interference** | Private PID namespace (`CLONE_NEWPID`); private procfs (`subset=pid`); capability sets zeroed; `PR_SET_DUMPABLE(0)` prevents ptrace inspection; worker is PID 1 with explicit SIGTERM handler. | Worker sees only PID 1; host processes invisible; `PR_SET_DUMPABLE(0)` prevents memory dumping. |
-| **SEC-REQ-08: External Deterministic Sandbox Verification** | 4-event synchronization progression (Gate $\to$ Ready $\to$ Execve EOF $\to$ Boot Ack $\to$ Handshake); supervisor independently checks exit codes and cgroups. | Supervisor logs deterministic confirmation of each lifecycle event. |
+| **SEC-REQ-08: External Deterministic Sandbox Verification** | Internal post-fork barrier + bounded sync progression (Gate $\to$ `WORKER_FORKED(Pw)` $\to$ `SANDBOX_READY` $\to$ Execve EOF $\to$ Boot Ack $\to$ Handshake); supervisor anchors `pidfd_l`/`pidfd_w` + `starttime` and checks `/proc/<Pw>/status` (`PPid == Pl`, `NoNewPrivs: 1`, `Seccomp: 2`), exit codes, and cgroups. | Supervisor logs deterministic confirmation of each lifecycle event with PID-reuse rejection. |
 | **SEC-REQ-09: IPC Protocol & Lifecycle Compatibility** | Preserves ADR-003 socketpair IPC (512 KiB bound); preserves exact M9 shutdown timings (200 ms EOF $\to$ 300 ms SIGTERM $\to$ SIGKILL); launcher mirrors worker exit status. | M9 integration test suite passes unmodified; termination ladders function deterministically. |
-| **SEC-REQ-10: Platform Compatibility & Safe Refusal Policy** | Dual-mode policy: Strict mode enforces cgroup v2 and procfs `subset=pid` (safe refusal if missing); Permissive mode enables fallback rlimits; runtime probing for Landlock ABI 4–8. | Operates safely in containerized development environments and production Linux desktops. |
+| **SEC-REQ-10: Platform Compatibility & Safe Refusal Policy** | Dual-mode policy: Strict mode enforces cgroup v2 (`systemd >= 253` or delegated subtree) and procfs `subset=pid` (safe refusal if missing); Permissive mode tracks `WorkerStatus::RunningDegradedIsolation`; runtime probing for Landlock ABI 4–8. | Operates safely in containerized development environments and production Linux desktops. |
 
 ---
 
@@ -719,10 +779,10 @@ This matrix maps the approved design to the ten formal requirements established 
 
 | Environment | Kernel | Init System | User Namespaces | Landlock Version | Expected Sandbox Mode | Verification Strategy |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **GitHub Codespaces / Docker** | 6.8.0-azure | docker-init (Non-systemd) | Supported (`unprivileged_userns_clone=1`) | **ABI v4** | Permissive Fallback (User NS + Pivot Root + Landlock v4 + Seccomp + POSIX rlimits) | Validates unprivileged namespace isolation, Landlock ABI 4 single-threaded launcher, and non-systemd rlimit fallback. |
-| **Ubuntu 24.04 LTS (Desktop/Server)** | 6.8+ Generic | systemd v255 | Supported | **ABI v4** | Strict Mode (Full Cgroup v2 Scope + Landlock v4 + Seccomp + Pivot Root) | Validates systemd D-Bus transient scope creation and cgroup memory/PID enforcement. |
-| **Ubuntu 24.10 / Fedora 40** | 6.10+ Generic | systemd v256 | Supported | **ABI v5** | Strict Mode (Full Cgroup v2 + Landlock v5 + Seccomp) | Validates compatibility with `LANDLOCK_ACCESS_FS_IOCTL_DEV`. |
-| **Linux 7.0+ (Future)** | 7.0+ Generic | systemd v258+ | Supported | **ABI v8** | Strict Mode (Cgroup v2 + Landlock v8 with `TSYNC` + Seccomp) | Validates optional `LANDLOCK_RESTRICT_SELF_TSYNC` activation. |
+| **GitHub Codespaces / Docker** | 6.8.0-azure | docker-init (Non-systemd) | Supported (`unprivileged_userns_clone=1`) | **ABI v4** | Permissive Fallback (User NS + Pivot Root + Landlock v4 + Seccomp + Child POSIX rlimits) | Validates unprivileged namespace isolation, Landlock ABI 4 single-threaded launcher, and non-systemd rlimit fallback (unit/mock tests for cgroup backends). |
+| **Ubuntu 24.04 LTS (Desktop/Server)** | 6.8+ Generic | systemd v255 ($\ge 253$) | Supported | **ABI v4** | Strict Mode (Full Cgroup v2 Scope + Landlock v4 + Seccomp + Pivot Root) | Host-dependent validation of systemd D-Bus transient scope creation (`JobRemoved`, `OOMPolicy=kill`) and cgroup memory/PID/CPU enforcement. |
+| **Ubuntu 24.10 / Fedora 40** | 6.10+ Generic | systemd v256 ($\ge 253$) | Supported | **ABI v5** | Strict Mode (Full Cgroup v2 + Landlock v5 + Seccomp) | Validates compatibility with `LANDLOCK_ACCESS_FS_IOCTL_DEV` and strict cgroup v2 scope. |
+| **Linux 7.0+ (Future)** | 7.0+ Generic | systemd v258+ ($\ge 253$) | Supported | **ABI v8** | Strict Mode (Cgroup v2 + Landlock v8 with `TSYNC` + Seccomp) | Validates optional `LANDLOCK_RESTRICT_SELF_TSYNC` activation. |
 | **Hardened Kernel / Rootless Disabled** | Any | Any | Disabled (`unprivileged_userns_clone=0`) | Any | Launch Refusal (`SANDBOX_USERNS_DISABLED`) | Verifies that strict mode cleanly aborts with an actionable configuration error. |
 
 ---
@@ -746,9 +806,9 @@ To ensure disciplined execution, M10c will proceed across four sequential phases
 flowchart TD
     P1["Phase 1: Minimal Rust Launcher Crate<br>- crates/aurora-worker-launcher<br>- Linux namespaces, UID/GID mapping<br>- Minimal rootfs assembly & pivot_root"]
     
-    P2["Phase 2: Security Filter Application<br>- Single-threaded Landlock ABI v4 ruleset<br>- Seccomp Stage 1 filter (clone3 ENOSYS, clone thread check)<br>- Cgroup gate & sync pipe protocol implementation"]
+    P2["Phase 2: Security Filter Application<br>- Single-threaded Landlock ABI v4 ruleset<br>- Seccomp Stage 1 filter & MDWE<br>- Pre-exec confinement verification"]
     
-    P3["Phase 3: Supervisor Integration<br>- Update WorkerSupervisor in crates/aurora-ai<br>- D-Bus systemd transient scope attachment<br>- Implement 4-event synchronization reader"]
+    P3["Phase 3: Supervisor & Resource Integration<br>- Surgical launcher FD/sync/sandbox-root/rlimit contract<br>- Cgroup v2 (systemd >= 253 scope or delegated subtree)<br>- Bounded sync reader, joined stderr thread, fixed test harness"]
     
     P4["Phase 4: Python Bootstrap & Sealing<br>- Update interpreter invocation (-I -S -B)<br>- Implement aurora_seal C extension (Stage 2 Seccomp seal)<br>- Register Python PID 1 SIGTERM handler"]
 
