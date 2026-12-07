@@ -8,8 +8,8 @@
 //!   cgroups are included and marked `#[ignore]`.
 
 use aurora_ai::cgroup::{
-    ActiveBackendKind, CgroupError, CgroupHandle, CgroupTelemetry, DelegatedCgroupBackend,
-    SystemdCgroupBackend,
+    ActiveBackendKind, CgroupError, CgroupHandle, CgroupManager, CgroupTelemetry,
+    DelegatedCgroupBackend, SystemdCgroupBackend,
 };
 use aurora_ai::config::CgroupLimits;
 use aurora_ai::{
@@ -248,10 +248,12 @@ fn test_turn_crash_no_replay_recovery_and_deterministic_refusal_no_budget_burn()
     assert_eq!(sup.state(), WorkerState::Recovering);
     assert_eq!(sup.consecutive_restarts(), 1);
 
-    // 2. Deterministic refusal during lazy recovery must NOT consume crash-restart budget
+    // 2. Deterministic refusal during lazy recovery must NOT consume crash-restart budget.
+    // Explicitly configure an unavailable delegated_cgroup_root so Strict-mode refusal is
+    // deterministic regardless of whether the host provides systemd --user or delegated cgroups.
     sup.config_mut().sandbox_mode = SandboxMode::Strict;
-    sup.config_mut().dbus_address_override =
-        Some("unix:path=/nonexistent/aurora-refuse.sock".to_string());
+    sup.config_mut().delegated_cgroup_root =
+        Some(PathBuf::from("/nonexistent/aurora-no-delegated-cgroup"));
     let ref_err = sup.execute_turn(&caller, "retry").unwrap_err();
     assert!(
         matches!(ref_err, SupervisorError::SandboxUnavailable(_)),
@@ -263,6 +265,11 @@ fn test_turn_crash_no_replay_recovery_and_deterministic_refusal_no_budget_burn()
         "Environmental refusal must not increment consecutive_restarts"
     );
     assert_eq!(sup.state(), WorkerState::Degraded);
+    assert!(sup.worker_pid().is_none(), "Launcher must be reaped");
+    assert!(
+        sup.confined_worker_pid().is_none(),
+        "Confined worker must never be launched on Strict refusal"
+    );
     assert!(!sup.is_stderr_thread_active());
     assert!(sup.active_sandbox_root().is_none());
 
@@ -272,9 +279,10 @@ fn test_turn_crash_no_replay_recovery_and_deterministic_refusal_no_budget_burn()
         degraded_err,
         SupervisorError::WorkerRestartLimitExceeded
     ));
+    assert!(sup.worker_pid().is_none());
+    assert!(sup.confined_worker_pid().is_none());
 
     // Reconfigure Permissive + valid harness and reset()
-    sup.config_mut().sandbox_mode = SandboxMode::Permissive;
     *sup.config_mut() = make_probe_config(SandboxMode::Permissive, vec!["phase3-harness", "ready"]);
     sup.reset().expect("reset must succeed");
     assert_eq!(sup.consecutive_restarts(), 0);
@@ -341,6 +349,8 @@ struct MockSystemdState {
     control_group: String,
     units: HashMap<String, (u32, String)>,
     recorded_props: Vec<String>,
+    start_calls: usize,
+    start_senders: Vec<String>,
     stop_calls: usize,
     reset_calls: usize,
     start_delay: Duration,
@@ -358,6 +368,8 @@ impl Default for MockSystemdState {
             control_group: "/init".to_string(),
             units: HashMap::new(),
             recorded_props: Vec::new(),
+            start_calls: 0,
+            start_senders: Vec::new(),
             stop_calls: 0,
             reset_calls: 0,
             start_delay: Duration::ZERO,
@@ -382,14 +394,18 @@ impl MockSystemdManager {
 
     async fn start_transient_unit(
         &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
         name: String,
         _mode: String,
         properties: Vec<(String, OwnedValue)>,
         _aux: Vec<(String, Vec<(String, OwnedValue)>)>,
     ) -> zbus::fdo::Result<OwnedObjectPath> {
+        let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
         let (job_path, result, delay, emit_mode, notify) = {
             let mut st = self.state.lock().unwrap();
+            st.start_calls += 1;
+            st.start_senders.push(sender);
             st.recorded_props = properties.iter().map(|(k, _)| k.clone()).collect();
             let unit_path_str = format!(
                 "/org/freedesktop/systemd1/unit/{}",
@@ -1208,6 +1224,149 @@ fn test_supervisor_systemd_timeout_keeps_gate_closed_reaps_launcher_and_preserve
     sup2.shutdown().unwrap();
 
     drop(mock_conn);
+}
+
+#[test]
+fn test_config_mut_dbus_override_propagation_across_lazy_recovery() {
+    let Some(broker1) = PrivateDbusBroker::start("prop-b1") else {
+        eprintln!("dbus-daemon not installed; skipping D-Bus propagation test");
+        return;
+    };
+    let Some(broker2) = PrivateDbusBroker::start("prop-b2") else {
+        eprintln!("dbus-daemon not installed; skipping D-Bus propagation test");
+        return;
+    };
+
+    let (mock1, st1) = spawn_mock_systemd_peer(&broker1.address, "255.4", "failed", "/init");
+    let (mock2, st2) = spawn_mock_systemd_peer(&broker2.address, "255.4", "failed", "/init");
+
+    let cfg = make_probe_config(
+        SandboxMode::Permissive,
+        vec!["phase3-harness", "crash-mid-turn"],
+    )
+    .with_dbus_address_override(broker1.address.clone())
+    .with_dbus_timeout_override(Duration::from_millis(250));
+    let mut sup = WorkerSupervisor::new(cfg);
+    sup.start().unwrap();
+
+    let caller = CallerIdentity::principal("u1");
+    assert!(matches!(
+        sup.execute_turn(&caller, "crash").unwrap_err(),
+        SupervisorError::WorkerTerminatedDuringTurn { .. }
+    ));
+    assert_eq!(sup.state(), WorkerState::Recovering);
+    assert_eq!(sup.consecutive_restarts(), 1);
+
+    // Reconfigure D-Bus overrides + Strict mode via config_mut() before lazy restart.
+    sup.config_mut().sandbox_mode = SandboxMode::Strict;
+    sup.config_mut().dbus_address_override = Some(broker2.address.clone());
+    sup.config_mut().dbus_timeout_override = Some(Duration::from_millis(200));
+
+    let _ = sup.execute_turn(&caller, "retry");
+
+    // Regardless of whether delegated fallback exists on the host, the Strict restart must
+    // attempt systemd attachment against broker2 (never broker1 or the host session bus).
+    assert_eq!(
+        st1.lock().unwrap().start_calls,
+        0,
+        "Stale broker1 must not be contacted after config_mut()"
+    );
+    assert_eq!(
+        st2.lock().unwrap().start_calls,
+        1,
+        "Updated broker2 must receive StartTransientUnit after config_mut()"
+    );
+
+    sup.shutdown().unwrap();
+    drop(mock2);
+    drop(mock1);
+}
+
+#[test]
+fn test_cgroup_manager_dbus_config_sync_connection_reuse_and_invalidation() {
+    let Some(broker1) = PrivateDbusBroker::start("sync-b1") else {
+        eprintln!("dbus-daemon not installed; skipping CgroupManager D-Bus sync test");
+        return;
+    };
+    let Some(broker2) = PrivateDbusBroker::start("sync-b2") else {
+        eprintln!("dbus-daemon not installed; skipping CgroupManager D-Bus sync test");
+        return;
+    };
+
+    let (mock1, st1) = spawn_mock_systemd_peer(&broker1.address, "255.4", "failed", "/init");
+    let (mock2, st2) = spawn_mock_systemd_peer(&broker2.address, "255.4", "failed", "/init");
+
+    let limits = CgroupLimits::default();
+    let mut mgr =
+        CgroupManager::with_timeout(Some(broker1.address.clone()), Duration::from_millis(200));
+
+    // 1. Initial call establishes and caches connection on broker1.
+    if let Ok(Some(mut h)) =
+        mgr.attach_paused_launcher(SandboxMode::Strict, std::process::id(), 1, &limits, None)
+    {
+        mgr.cleanup_generation(&mut h).unwrap();
+    }
+    assert!(mgr.has_systemd_connection());
+
+    // 2. Unchanged config returns false and preserves the exact cached D-Bus connection.
+    assert!(!mgr.sync_dbus_config(
+        Some(broker1.address.clone()),
+        Some(Duration::from_millis(200)),
+    ));
+    assert!(mgr.has_systemd_connection());
+
+    if let Ok(Some(mut h)) =
+        mgr.attach_paused_launcher(SandboxMode::Strict, std::process::id(), 2, &limits, None)
+    {
+        mgr.cleanup_generation(&mut h).unwrap();
+    }
+    {
+        let guard1 = st1.lock().unwrap();
+        assert_eq!(guard1.start_calls, 2);
+        assert_eq!(
+            guard1.start_senders[0], guard1.start_senders[1],
+            "Unchanged config must reuse the exact cached zbus Connection"
+        );
+    }
+
+    // 3. Timeout-only change invalidates cached connection and opens a fresh one on broker1.
+    assert!(mgr.sync_dbus_config(
+        Some(broker1.address.clone()),
+        Some(Duration::from_millis(400)),
+    ));
+    assert!(!mgr.has_systemd_connection());
+    if let Ok(Some(mut h)) =
+        mgr.attach_paused_launcher(SandboxMode::Strict, std::process::id(), 3, &limits, None)
+    {
+        mgr.cleanup_generation(&mut h).unwrap();
+    }
+    {
+        let guard1 = st1.lock().unwrap();
+        assert_eq!(guard1.start_calls, 3);
+        assert_ne!(
+            guard1.start_senders[2], guard1.start_senders[0],
+            "Timeout change must invalidate and replace the cached Connection"
+        );
+    }
+
+    // 4. Address change invalidates cached connection and routes subsequent calls to broker2.
+    assert!(mgr.sync_dbus_config(
+        Some(broker2.address.clone()),
+        Some(Duration::from_millis(400)),
+    ));
+    assert!(!mgr.has_systemd_connection());
+    if let Ok(Some(mut h)) =
+        mgr.attach_paused_launcher(SandboxMode::Strict, std::process::id(), 4, &limits, None)
+    {
+        mgr.cleanup_generation(&mut h).unwrap();
+    }
+    assert_eq!(st1.lock().unwrap().start_calls, 3);
+    assert_eq!(st2.lock().unwrap().start_calls, 1);
+    assert!(mgr.has_systemd_connection());
+
+    mgr.shutdown();
+    drop(mock2);
+    drop(mock1);
 }
 
 fn require_destructive_live_cgroup_opt_in() {

@@ -491,6 +491,10 @@ impl WorkerSupervisor {
     }
 
     /// Returns a mutable reference to the supervisor configuration.
+    ///
+    /// Changes to `dbus_address_override` and `dbus_timeout_override` are synchronized with
+    /// `CgroupManager` before subsequent worker launches once no active or unresolved systemd
+    /// scope handles depend on the prior D-Bus connection/configuration.
     pub fn config_mut(&mut self) -> &mut SupervisorConfig {
         &mut self.config
     }
@@ -756,6 +760,10 @@ impl WorkerSupervisor {
         {
             self.retry_unresolved_cgroup_cleanups()?;
         }
+
+        // Sync D-Bus overrides only after any unresolved Strict-mode cgroups have been cleaned up
+        // so cleanup always uses the original connection/configuration.
+        self.sync_cgroup_manager_config()?;
 
         let launcher_path = self.resolve_launcher_path()?;
         let (probe_opt, expected_host_exe) = match &self.config.test_spawner {
@@ -1165,6 +1173,45 @@ impl WorkerSupervisor {
         self.reader = Some(reader);
         self.writer = Some(writer);
         Ok(version)
+    }
+
+    fn has_pending_systemd_scopes(&self) -> bool {
+        let active_systemd = self
+            .active_cgroup
+            .as_ref()
+            .is_some_and(|h| matches!(h.kind, ActiveBackendKind::SystemdScope { .. }));
+        let unresolved_systemd = self
+            .unresolved_cgroup_cleanups
+            .iter()
+            .any(|e| matches!(e.handle.kind, ActiveBackendKind::SystemdScope { .. }));
+        active_systemd || unresolved_systemd
+    }
+
+    /// Synchronizes `CgroupManager`'s D-Bus configuration from `self.config` when no active or
+    /// unresolved `SystemdScope` handle depends on the prior connection/configuration.
+    fn sync_cgroup_manager_config(&mut self) -> Result<(), SupervisorError> {
+        if !self.cgroup_manager.systemd_config_differs(
+            self.config.dbus_address_override.as_deref(),
+            self.config.dbus_timeout_override,
+        ) {
+            return Ok(());
+        }
+        if self.has_pending_systemd_scopes() {
+            if self.config.sandbox_mode == SandboxMode::Strict {
+                return Err(SupervisorError::SandboxUnavailable(
+                    "cannot reconfigure systemd D-Bus overrides while a systemd scope cleanup is pending"
+                        .to_string(),
+                ));
+            }
+            // In Permissive mode, defer reconfiguration so cleanup of any pending Strict-mode
+            // systemd scope retains its original D-Bus connection/configuration.
+            return Ok(());
+        }
+        self.cgroup_manager.sync_dbus_config(
+            self.config.dbus_address_override.clone(),
+            self.config.dbus_timeout_override,
+        );
+        Ok(())
     }
 
     fn cleanup_and_merge_error(&mut self, primary: SupervisorError) -> SupervisorError {
@@ -2219,5 +2266,321 @@ mod tests {
         assert!(delegated.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[derive(Default)]
+    struct TestSystemdMockState {
+        start_senders: Vec<String>,
+        stop_calls: usize,
+        reset_calls: usize,
+        fail_stop: bool,
+        units: std::collections::HashSet<String>,
+    }
+
+    struct TestSystemdMock {
+        state: Arc<Mutex<TestSystemdMockState>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl TestSystemdMock {
+        #[zbus(property)]
+        fn version(&self) -> String {
+            "255.4".to_string()
+        }
+
+        async fn start_transient_unit(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(signal_emitter)] ctxt: zbus::object_server::SignalEmitter<'_>,
+            name: String,
+            _mode: String,
+            _properties: Vec<(String, zbus::zvariant::OwnedValue)>,
+            _aux: Vec<(String, Vec<(String, zbus::zvariant::OwnedValue)>)>,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+            let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
+            {
+                let mut st = self.state.lock().unwrap();
+                st.start_senders.push(sender);
+                st.units.insert(name.clone());
+            }
+            let job_path =
+                zbus::zvariant::OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1")
+                    .unwrap();
+            Self::job_removed(&ctxt, 1, job_path.clone(), name, "failed".to_string())
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            Ok(job_path)
+        }
+
+        async fn stop_unit(
+            &self,
+            #[zbus(signal_emitter)] ctxt: zbus::object_server::SignalEmitter<'_>,
+            name: String,
+            _mode: String,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.fail_stop {
+                    return Err(zbus::fdo::Error::Failed(format!(
+                        "simulated StopUnit failure for {name}"
+                    )));
+                }
+                st.stop_calls += 1;
+                st.units.remove(&name);
+            }
+            let job_path =
+                zbus::zvariant::OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/2")
+                    .unwrap();
+            Self::job_removed(&ctxt, 2, job_path.clone(), name, "done".to_string())
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            Ok(job_path)
+        }
+
+        fn reset_failed_unit(&self, _name: String) -> zbus::fdo::Result<()> {
+            self.state.lock().unwrap().reset_calls += 1;
+            Ok(())
+        }
+
+        #[zbus(signal)]
+        async fn job_removed(
+            ctxt: &zbus::object_server::SignalEmitter<'_>,
+            id: u32,
+            job: zbus::zvariant::OwnedObjectPath,
+            unit: String,
+            result: String,
+        ) -> zbus::Result<()>;
+    }
+
+    struct LocalDbusBroker {
+        child: Child,
+        sock_path: PathBuf,
+        address: String,
+    }
+
+    impl LocalDbusBroker {
+        fn start(tag: &str) -> Option<Self> {
+            let bin = if Path::new("/opt/conda/bin/dbus-daemon").exists() {
+                PathBuf::from("/opt/conda/bin/dbus-daemon")
+            } else if Path::new("/usr/bin/dbus-daemon").exists() {
+                PathBuf::from("/usr/bin/dbus-daemon")
+            } else {
+                return None;
+            };
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let sock_path = std::env::temp_dir().join(format!(
+                "aurora-sup-unit-dbus-{tag}-{}-{nanos}.sock",
+                std::process::id()
+            ));
+            let address = format!("unix:path={}", sock_path.display());
+            let child = Command::new(bin)
+                .arg("--session")
+                .arg("--nopidfile")
+                .arg("--nofork")
+                .arg(format!("--address={address}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !sock_path.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Some(Self {
+                child,
+                sock_path,
+                address,
+            })
+        }
+    }
+
+    impl Drop for LocalDbusBroker {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_file(&self.sock_path);
+        }
+    }
+
+    fn attach_mock_systemd(
+        address: &str,
+    ) -> (zbus::blocking::Connection, Arc<Mutex<TestSystemdMockState>>) {
+        let state = Arc::new(Mutex::new(TestSystemdMockState::default()));
+        let conn = zbus::blocking::connection::Builder::address(address)
+            .unwrap()
+            .name("org.freedesktop.systemd1")
+            .unwrap()
+            .build()
+            .unwrap();
+        conn.object_server()
+            .at(
+                "/org/freedesktop/systemd1",
+                TestSystemdMock {
+                    state: Arc::clone(&state),
+                },
+            )
+            .unwrap();
+        (conn, state)
+    }
+
+    #[test]
+    fn test_supervisor_dbus_config_sync_reuses_connection_and_preserves_scope_cleanup() {
+        let Some(broker1) = LocalDbusBroker::start("b1") else {
+            eprintln!("dbus-daemon not installed; skipping supervisor D-Bus sync unit test");
+            return;
+        };
+        let Some(broker2) = LocalDbusBroker::start("b2") else {
+            eprintln!("dbus-daemon not installed; skipping supervisor D-Bus sync unit test");
+            return;
+        };
+
+        let (mock1, st1) = attach_mock_systemd(&broker1.address);
+        let (mock2, st2) = attach_mock_systemd(&broker2.address);
+        let limits = crate::config::CgroupLimits::default();
+
+        let cfg = SupervisorConfig::default()
+            .with_sandbox_mode(SandboxMode::Strict)
+            .with_signal_handling(false)
+            .with_dbus_address_override(broker1.address.clone())
+            .with_dbus_timeout_override(Duration::from_millis(250));
+        let mut sup = WorkerSupervisor::new(cfg);
+
+        // 1. Establish cached connection on broker1, then verify unchanged sync preserves reuse.
+        if let Ok(Some(mut h)) = sup.cgroup_manager.attach_paused_launcher(
+            SandboxMode::Strict,
+            std::process::id(),
+            1,
+            &limits,
+            None,
+        ) {
+            let _ = sup.cgroup_manager.cleanup_generation(&mut h);
+        }
+        assert!(sup.has_systemd_connection());
+        sup.sync_cgroup_manager_config().unwrap();
+        assert!(sup.has_systemd_connection());
+        if let Ok(Some(mut h)) = sup.cgroup_manager.attach_paused_launcher(
+            SandboxMode::Strict,
+            std::process::id(),
+            2,
+            &limits,
+            None,
+        ) {
+            let _ = sup.cgroup_manager.cleanup_generation(&mut h);
+        }
+        {
+            let guard1 = st1.lock().unwrap();
+            assert_eq!(guard1.start_senders.len(), 2);
+            assert_eq!(
+                guard1.start_senders[0], guard1.start_senders[1],
+                "Unchanged config must preserve cached D-Bus connection"
+            );
+        }
+
+        // 2. Active SystemdScope on broker1 must still clean up on broker1 even after config_mut()
+        // changes dbus_address_override and dbus_timeout_override to broker2.
+        let unit1 = "aurora-worker-test-active-1.scope".to_string();
+        st1.lock().unwrap().units.insert(unit1.clone());
+        sup.active_cgroup = Some(CgroupHandle {
+            generation: 10,
+            kind: ActiveBackendKind::SystemdScope {
+                unit_name: unit1,
+                control_group: "/nonexistent-unit-1".to_string(),
+            },
+            cgroup_dir: PathBuf::from("/nonexistent-unit-1"),
+            telemetry: CgroupTelemetry::default(),
+        });
+        sup.config_mut().dbus_address_override = Some(broker2.address.clone());
+        sup.config_mut().dbus_timeout_override = Some(Duration::from_millis(400));
+
+        // Strict sync must refuse while active scope is pending; cleanup must succeed on broker1.
+        assert!(matches!(
+            sup.sync_cgroup_manager_config(),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+        let stops_before_active_cleanup = st1.lock().unwrap().stop_calls;
+        let resets_before_active_cleanup = st1.lock().unwrap().reset_calls;
+        sup.cleanup_active_worker().unwrap();
+        assert_eq!(
+            st1.lock().unwrap().stop_calls,
+            stops_before_active_cleanup + 1
+        );
+        assert_eq!(
+            st1.lock().unwrap().reset_calls,
+            resets_before_active_cleanup + 1
+        );
+        assert!(!st1
+            .lock()
+            .unwrap()
+            .units
+            .contains("aurora-worker-test-active-1.scope"));
+        assert_eq!(st2.lock().unwrap().stop_calls, 0);
+
+        // 3. Unresolved SystemdScope on broker1: reset config back to broker1, fail cleanup once,
+        // then mutate config to broker2 + Permissive and verify cleanup capability is preserved.
+        sup.sync_cgroup_manager_config().unwrap();
+        // Now active config in cgroup_manager is broker2; switch back to broker1 first.
+        sup.config_mut().dbus_address_override = Some(broker1.address.clone());
+        sup.sync_cgroup_manager_config().unwrap();
+
+        let unit2 = "aurora-worker-test-unresolved-2.scope".to_string();
+        {
+            let mut guard1 = st1.lock().unwrap();
+            guard1.units.insert(unit2.clone());
+            guard1.fail_stop = true;
+        }
+        sup.unresolved_cgroup_cleanups.push(UnresolvedCgroupEntry {
+            handle: CgroupHandle {
+                generation: 11,
+                kind: ActiveBackendKind::SystemdScope {
+                    unit_name: unit2,
+                    control_group: "/nonexistent-unit-2".to_string(),
+                },
+                cgroup_dir: PathBuf::from("/nonexistent-unit-2"),
+                telemetry: CgroupTelemetry::default(),
+            },
+            populated: false,
+            last_error: "initial failure".to_string(),
+        });
+
+        // Mutate to Permissive + broker2 while unresolved broker1 scope remains.
+        sup.config_mut().sandbox_mode = SandboxMode::Permissive;
+        sup.config_mut().dbus_address_override = Some(broker2.address.clone());
+        // Permissive sync defers reconfiguration so broker1 cleanup capability is preserved.
+        sup.sync_cgroup_manager_config().unwrap();
+
+        st1.lock().unwrap().fail_stop = false;
+        let stops_before_retry = st1.lock().unwrap().stop_calls;
+        sup.retry_cgroup_cleanup().unwrap();
+        assert_eq!(st1.lock().unwrap().stop_calls, stops_before_retry + 1);
+        assert!(!st1
+            .lock()
+            .unwrap()
+            .units
+            .contains("aurora-worker-test-unresolved-2.scope"));
+        assert_eq!(st2.lock().unwrap().stop_calls, 0);
+        assert!(sup.unresolved_cgroup_cleanups().is_empty());
+
+        // 4. Once no pending SystemdScope remains, sync switches cleanly to broker2.
+        sup.config_mut().sandbox_mode = SandboxMode::Strict;
+        sup.sync_cgroup_manager_config().unwrap();
+        assert!(!sup.has_systemd_connection());
+        if let Ok(Some(mut h)) = sup.cgroup_manager.attach_paused_launcher(
+            SandboxMode::Strict,
+            std::process::id(),
+            3,
+            &limits,
+            None,
+        ) {
+            let _ = sup.cgroup_manager.cleanup_generation(&mut h);
+        }
+        assert_eq!(st1.lock().unwrap().start_senders.len(), 2);
+        assert_eq!(st2.lock().unwrap().start_senders.len(), 1);
+
+        sup.shutdown().unwrap();
+        drop(mock2);
+        drop(mock1);
     }
 }

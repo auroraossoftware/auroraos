@@ -130,6 +130,37 @@ impl SystemdCgroupBackend {
         self.conn.is_some()
     }
 
+    /// Returns whether `dbus_address_override` or `dbus_timeout` differs from the active
+    /// configuration.
+    pub fn config_differs(
+        &self,
+        dbus_address_override: Option<&str>,
+        dbus_timeout: Duration,
+    ) -> bool {
+        let effective_timeout = dbus_timeout.max(Duration::from_millis(1));
+        self.dbus_address_override.as_deref() != dbus_address_override
+            || self.dbus_timeout != effective_timeout
+    }
+
+    /// Synchronizes the D-Bus address and timeout overrides, closing any cached connection only
+    /// when the effective configuration actually changed.
+    ///
+    /// Returns `true` if the configuration changed (and any cached connection was closed).
+    pub fn sync_config(
+        &mut self,
+        dbus_address_override: Option<String>,
+        dbus_timeout: Duration,
+    ) -> bool {
+        let effective_timeout = dbus_timeout.max(Duration::from_millis(1));
+        if !self.config_differs(dbus_address_override.as_deref(), effective_timeout) {
+            return false;
+        }
+        self.close_connection();
+        self.dbus_address_override = dbus_address_override;
+        self.dbus_timeout = effective_timeout;
+        true
+    }
+
     /// Lazily establishes (or reuses) the single `zbus::blocking::Connection`.
     pub fn ensure_connection(&mut self) -> Result<&Connection, CgroupError> {
         if self.conn.is_none() {
@@ -877,6 +908,39 @@ impl CgroupManager {
 
     pub fn has_systemd_connection(&self) -> bool {
         self.systemd.has_active_connection()
+    }
+
+    fn effective_dbus_timeout(dbus_timeout_override: Option<Duration>) -> Duration {
+        dbus_timeout_override
+            .unwrap_or(DBUS_SIGNALS_TIMEOUT)
+            .max(Duration::from_millis(1))
+    }
+
+    /// Returns whether `dbus_address_override` or `dbus_timeout_override` differs from the
+    /// active `SystemdCgroupBackend` configuration.
+    pub fn systemd_config_differs(
+        &self,
+        dbus_address_override: Option<&str>,
+        dbus_timeout_override: Option<Duration>,
+    ) -> bool {
+        let effective_timeout = Self::effective_dbus_timeout(dbus_timeout_override);
+        self.systemd
+            .config_differs(dbus_address_override, effective_timeout)
+    }
+
+    /// Synchronizes `SystemdCgroupBackend` D-Bus overrides if changed, closing any cached
+    /// connection only when the effective address or timeout differs.
+    ///
+    /// Callers must ensure no active or unresolved `SystemdScope` handles still depend on the
+    /// prior connection/configuration before calling this method.
+    pub fn sync_dbus_config(
+        &mut self,
+        dbus_address_override: Option<String>,
+        dbus_timeout_override: Option<Duration>,
+    ) -> bool {
+        let effective_timeout = Self::effective_dbus_timeout(dbus_timeout_override);
+        self.systemd
+            .sync_config(dbus_address_override, effective_timeout)
     }
 
     /// Returns whether the cgroup allocation currently appears populated / active.
