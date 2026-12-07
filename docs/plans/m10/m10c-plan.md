@@ -1,9 +1,10 @@
 # Milestone 10c Plan: Sandbox Implementation
 
 * **Plan Status:** Approved
-* **Execution Status:** Phase 1 Authorized; Phase 1 Not Yet Started
-* **Authorization Note:** Phase 1 has been explicitly authorized for execution; subsequent phases remain subject to sequential gating.
+* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 Entry Gate Satisfied (Not Yet Started)
+* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Phase 4's sequential entry gate is satisfied and Phase 4 is eligible for entry; Phase 4 has **not** started and its requirements remain incomplete.
 * **Date:** 2026-11-23
+* **Last Updated:** 2026-12-07
 * **Authoritative Architecture Context:**
   - [ADR-001: Core Daemon Language, Initial Worker Runtime, and Process Boundary](../../decisions/0001-core-daemon-and-worker-runtime-architecture.md)
   - [ADR-002: Capability and Permission Architecture](../../decisions/0002-capability-and-permission-architecture.md)
@@ -492,9 +493,14 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 *(Do not claim Codespaces tests live systemd or delegated-cgroup enforcement unless explicitly verified.)*
 
 ### 5.7 Acceptance Criteria
-- All Phase 1 and Phase 2 launcher tests continue to pass after surgical launcher updates.
-- Phase 3 unit, mock, and live fixed-harness lifecycle tests pass in the current environment; host-dependent systemd and delegated-cgroup suites pass on a capable Linux host (`systemd >= 253` / delegated cgroup v2).
-- Existing supervisor and M9 lifecycle tests pass without regression.
+
+* **Phase 3 Status:** **Accepted / Complete** (Verified 2026-12-07 at commit `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`)
+
+| Acceptance Criterion | Verification Evidence | Status |
+| :--- | :--- | :---: |
+| All Phase 1 and Phase 2 launcher tests continue to pass after surgical launcher updates. | Covered by complete workspace test verification (`299 passed, 0 failed, 2 ignored`). | **MET** |
+| Phase 3 unit, mock, and live fixed-harness lifecycle tests pass in the current environment; host-dependent systemd and delegated-cgroup suites pass on a capable Linux host (`systemd >= 253` / delegated cgroup v2). | Workspace verification (`299 passed, 0 failed, 2 ignored`) passed; both previously ignored live host tests subsequently passed individually on the real CloudLab Linux host (2026-12-07, exit code `0`). | **MET** |
+| Existing supervisor and M9 lifecycle tests pass without regression. | Covered by complete workspace test verification (`299 passed, 0 failed`), with workspace Clippy zero warnings, formatting checks passed, and `git diff --check` passed. | **MET** |
 
 ### 5.8 Dependencies on Preceding Phases
 - Phase 1 (Launcher executable) and Phase 2 (Kernel security filters).
@@ -502,9 +508,33 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 ### 5.9 Explicit Non-Goals
 - No production Python `bootstrap.py`, `aurora_seal.c`, Stage 2 Seccomp seal, or `worker/main.py` bootstrap changes (Phase 4).
 
+### 5.10 Phase 3 Final Acceptance Record
+
+* **Status:** **Accepted / Complete**
+* **Acceptance Date:** 2026-12-07
+* **Verified Revision:** `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`
+* **Complete Workspace Verification (Prior Run):** `299 passed, 0 failed, 2 ignored` (covering Phase 1, Phase 2, Phase 3 unit/mock/fixed-harness lifecycle, and M9 regression suites; the 2 ignored tests were subsequently executed individually below).
+* **Live CloudLab Host Acceptance Results (Real CloudLab Linux Host):**
+  1. `test_host_live_systemd_strict_scope_and_limits_enforcement`
+     - **Result:** `1 passed, 0 failed, 0 ignored` (exit code `0`)
+     - **Date:** `2026-12-07`
+     - **Log:** `~/aurora-m10c-logs/systemd-live-20261207-092847.log`
+  2. `test_host_live_delegated_subtree_containment_and_cleanup`
+     - **Result:** `1 passed, 0 failed, 0 ignored` (exit code `0`)
+     - **Date:** `2026-12-07`
+     - **Log:** `~/aurora-m10c-logs/delegated-live-20261207-093620.log`
+  - Both live host tests exercised actual host cgroup enforcement, OOM handling, and cleanup assertions.
+* **Additional Verification:**
+  - Workspace Clippy: zero warnings.
+  - Formatting checks: passed.
+  - `git diff --check`: passed.
+* **Phase 4 Entry Status:** **Entry Gate Satisfied / Eligible for Entry (Not Started; Requirements Not Complete)**. All Phase 3 acceptance criteria are satisfied, clearing the sequential prerequisite for Phase 4. Phase 4 implementation and verification have **not** started.
+
 ---
 
 ## 6. Phase 4 — Python Bootstrap Integration
+
+* **Phase 4 Entry Status:** **Entry Gate Satisfied / Ready for Entry (Not Started; Requirements Not Complete)** — Phases 1, 2, and 3 are Complete and Accepted (Phase 3 accepted 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Phase 4 has **not** started and none of its deliverables or acceptance criteria are complete.
 
 ### 6.1 Objectives
 1. Implement isolated Python interpreter invocation:
@@ -571,7 +601,7 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 - All unit, integration, and regression tests pass.
 
 ### 6.8 Dependencies on Preceding Phases
-- Phases 1, 2, and 3 complete and verified.
+- Phases 1, 2, and 3 complete and verified (**Satisfied:** Phase 3 Final Acceptance recorded 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`; Phase 4 remains unstarted).
 
 ### 6.9 Explicit Non-Goals
 - Exhaustive penetration testing and adversarial red-teaming (reserved for Milestone 10d).
@@ -602,10 +632,10 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 [Phase 3.5: Phase 3 Fixed-Harness Lifecycle Tests (Codespaces / Container)]
        |
        v
-[Phase 3.6: Host-Dependent Systemd (>= 253) & Delegated-Cgroup Verification]
+[Phase 3.6: Host-Dependent Systemd (>= 253) & Delegated-Cgroup Verification] (Accepted 2026-12-07 @ 0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4)
        |
-       v (Verification Gate: supervisor_sandbox_lifecycle_tests + host cgroup suites pass)
-[Phase 4: Python Bootstrap, Dumpability Verification, aurora_seal & Full Sandbox Verification]
+       v (Verification Gate SATISFIED: 299 passed + both live CloudLab host cgroup tests passed)
+[Phase 4: Python Bootstrap, Dumpability Verification, aurora_seal & Full Sandbox Verification] (Entry Gate Met; Not Yet Started)
        |
        v (Verification Gate: m10c_end_to_end_sandbox_tests pass & 25/25 Python tests pass)
 [Milestone 10c Complete -> Handover to M10d Adversarial Verification]

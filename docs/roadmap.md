@@ -597,13 +597,13 @@ The milestones documented below track prototype implementation progress against 
 ---
 
 ### Sub-milestone M10c: Sandbox Implementation
-* **Status:** In Progress (Phases 1–3 Complete; Phase 4 Planned)
+* **Status:** In Progress (Phases 1–3 Complete & Accepted; Phase 4 Entry Gate Satisfied — Not Yet Started)
 * **Purpose:** Implement the sandbox launcher, supervisor integration, procfs verification, and runtime isolation controls without regressing existing M1–M9 vertical slice capabilities or IPC contracts.
 * **Completed Deliverables (Phases 1–3):**
   * **Phase 1:** Native Rust launcher (`crates/aurora-worker-launcher`) implementing rootless namespaces (`CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWNS`, `CLONE_NEWPID`), UID/GID mapping, `pivot_root` minimal rootfs with `procfs` `subset=pid`, 5-set capability purge, `NoNewPrivs`, pre-exec `PR_SET_DUMPABLE(0)`, two-way `pdeath` sync, and `SIGTERM`-forwarding proxy reaper (`tests/launcher_isolation_tests.rs`).
   * **Phase 2:** Version-aware Landlock (ABI v4 baseline with v5/v6/v8 probing), MDWE (`PR_SET_MDWE`), and Seccomp-BPF Stage 1 syscall filtering (`tests/landlock_seccomp_tests.rs`).
-  * **Phase 3:** `WorkerSupervisor` launcher integration, `--sandbox-root` lifecycle, cgroup startup gate (FD 4), atomic binary FD 3 sync frames + `pidfd`/procfs identity verification, bounded stderr drain thread, and `CgroupManager` (`zbus` `systemd >= 253` transient scopes + delegated cgroup v2 subtrees) with `Strict` default and `--permissive` fallback (`tests/phase3_sync_protocol_tests.rs`, `tests/supervisor_sandbox_lifecycle_tests.rs`).
-* **Remaining Deliverables (Phase 4):**
+  * **Phase 3 (Accepted / Complete — 2026-12-07 @ `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`):** `WorkerSupervisor` launcher integration, `--sandbox-root` lifecycle, cgroup startup gate (FD 4), atomic binary FD 3 sync frames + `pidfd`/procfs identity verification, bounded stderr drain thread, and `CgroupManager` (`zbus` `systemd >= 253` transient scopes + delegated cgroup v2 subtrees) with `Strict` default and `--permissive` fallback (`tests/phase3_sync_protocol_tests.rs`, `tests/supervisor_sandbox_lifecycle_tests.rs`). Verified by workspace suite (`299 passed, 0 failed, 2 ignored`), Clippy (zero warnings), formatting checks, `git diff --check`, and individual CloudLab live host acceptance runs of `test_host_live_systemd_strict_scope_and_limits_enforcement` (`1 passed, 0 failed, 0 ignored`, exit `0`, `~/aurora-m10c-logs/systemd-live-20261207-092847.log`) and `test_host_live_delegated_subtree_containment_and_cleanup` (`1 passed, 0 failed, 0 ignored`, exit `0`, `~/aurora-m10c-logs/delegated-live-20261207-093620.log`).
+* **Remaining Deliverables (Phase 4 — Entry Gate Satisfied; Not Started / Incomplete):**
   * Isolated Python bootstrap (`worker/bootstrap.py` under `python3 -I -S -B`), native `aurora_seal` C extension for post-exec `PR_SET_DUMPABLE(0)` re-lock and Seccomp Stage 2 (`execve`/`execveat` seal), and end-to-end sandboxed Python worker verification (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs`).
 * **Reference Plan:** [`docs/plans/m10/m10c-plan.md`](plans/m10/m10c-plan.md)
 
