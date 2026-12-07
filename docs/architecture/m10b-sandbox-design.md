@@ -146,7 +146,7 @@ sequenceDiagram
     participant C as Worker Child (PID 1)
     participant P as Python Worker
 
-    Note over S: Create pipes (sync FD 3, gate FD 4, boot_ack FD 5, stderr FD 2) & 0700 host sandbox_root
+    Note over S: Create pipes (sync FD 3, gate FD 4, stderr FD 2), boot_ack FD 5 (UnixStream::pair), & 0700 host sandbox_root
     S->>L: fork() & execve("aurora-worker-launcher", --sandbox-root, --sync-fd 3, --cgroup-gate-fd 4, --boot-ack-fd 5)
     Note over S: Capture pidfd_l = pidfd_open(Pl); start dedicated stderr reader thread on log_r
     Note over L: Phase 1: Parent-Death Init & Stderr Redirect
@@ -274,10 +274,10 @@ Inside the worker child's private mount namespace:
    `mount("tmpfs", sandbox_root, "tmpfs", MS_NODEV | MS_NOSUID, "size=64M,mode=0755")`.
 3. **Directory Skeleton**:
    Create mount points: `/usr`, `/lib`, `/lib64`, `/bin`, `/dev`, `/proc`, `/tmp`, `/app`, `/put_old`.
-4. **Read-Only System Bind Mounts**:
-   Bind-mount `/usr`, `/lib`, `/lib64`, and the application root `/app` read-only:
+4. **Read-Only System & Worker-Bundle Bind Mounts**:
+   Bind-mount `/usr`, `/lib`, `/lib64` read-only, and in production (`probe_exe.is_none()`) create `/app` (`0555`) and bind-mount strictly `<app_dir>/worker` read-only onto `/app/worker` (validating non-symlink regular files, ownership, no `0o022` write bits, absence of `ST_NOEXEC`, and valid ELF64 `ET_DYN` `EM_X86_64` header on `aurora_seal.so`):
    - Modern Linux ($\ge 5.12$): Use `mount_setattr(dirfd, "", AT_EMPTY_PATH | AT_RECURSIVE, &attr, sizeof(attr))` with `MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV`.
-   - Fallback: Traditional two-step remount (`MS_BIND | MS_REC` followed by `MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NODEV | MS_NOSUID | MS_REC`).
+   - Fallback: Traditional per-mount enumeration and individual remount (`MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NODEV | MS_NOSUID` preserving `noexec`/`nosymfollow`, without `MS_REC`).
 5. **Minimal `/dev` Tmpfs**:
    Mount tmpfs at `/dev` (`size=64k,mode=0755,nosuid,noexec`).
    Bind-mount character devices from host:
@@ -391,14 +391,14 @@ flowchart LR
     end
 
     subgraph Stage 2: Python Bootstrap Seal
-        C["Installed by aurora_seal<br>in bootstrap.py"] --> D["Permanently drops:<br>SYS_execve -> KILL_PROCESS<br>SYS_execveat -> KILL_PROCESS<br>Applied with TSYNC across all threads."]
+        C["Installed by aurora_seal<br>in bootstrap.py"] --> D["Validates AUDIT_ARCH_X86_64 & kills x32;<br>Permanently drops:<br>SYS_execve -> KILL_PROCESS<br>SYS_execveat -> KILL_PROCESS<br>SYS_seccomp -> EPERM<br>Applied with TSYNC across all threads."]
     end
 
     B --> C
 ```
 
 - **Stage 1 (Pre-Exec Launcher Filter)**: Installed in the worker child after dropping capabilities and applying `NoNewPrivs`, `PR_SET_DUMPABLE(0)`, `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)`, and Landlock, immediately before `execve()`. Allows memory management, `fcntl`, threading, a single `execve` to start Python, read-only `PR_GET_MDWE` (while denying `PR_SET_MDWE` with `EPERM`), and `SYS_seccomp` restricted strictly to `SECCOMP_SET_MODE_FILTER` with exact `SECCOMP_FILTER_FLAG_TSYNC` (rejecting `SPEC_ALLOW`, `NEW_LISTENER`, `LOG`, `TSYNC_ESRCH`, `WAIT_KILLABLE_RECV`, `0`, and unknown flags). Explicitly denies `SYS_ptrace`, `SYS_bpf`, `SYS_process_vm_writev`, `SYS_process_vm_readv`, and `SYS_userfaultfd` with `EPERM` without relying on host sysctls.
-- **Stage 2 (Post-Bootstrap Interpreter Seal)**: Applied by `aurora_seal` in `bootstrap.py` before any application or third-party code is imported. Permanently disables `SYS_execve` and `SYS_execveat`.
+- **Stage 2 (Post-Bootstrap Interpreter Seal)**: Applied by `aurora_seal` in `bootstrap.py` after `verify_post_exec_handoff()` and `PR_SET_DUMPABLE(0)` and before any application or third-party code is imported. Validates `AUDIT_ARCH_X86_64`, kills `__X32_SYSCALL_BIT`, permanently kills `SYS_execve` and `SYS_execveat` (`SECCOMP_RET_KILL_PROCESS`), and returns `EPERM` on subsequent `SYS_seccomp` calls.
 
 ---
 
@@ -468,49 +468,91 @@ The launcher invokes Python with isolated flags:
 - `-B`: Disables writing compiled `.pyc` files.
 - `envp`: Explicitly sanitized environment containing only `["PYTHONUNBUFFERED=1", "LC_ALL=C.UTF-8", "LANG=C.UTF-8", NULL]`. All host variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`) are eliminated.
 
-### 13.2 Modern Native Extension Loading
-Because `-I -S` prevents ambient directory additions to `sys.path`, `bootstrap.py` uses modern Python 3.10+ `importlib` APIs to load `aurora_seal` directly from its canonical path:
+### 13.2 Modern Native Extension Loading & Two-Phase Sealing Barrier
+Because `-I -S` prevents ambient directory additions to `sys.path` and Linux resets `mm->dumpable` to `1` across `execve()`, `bootstrap.py` coordinates a deterministic two-phase barrier on FD 5 (`UnixStream::pair()`) so `WorkerSupervisor` verifies `/proc/<Pw>/exe` while `dumpable == 1`, then `bootstrap.py` loads `aurora_seal` directly via `importlib.util` (registering `sys.modules["aurora_seal"]` with cleanup on failure and retaining a module-level strong reference for process lifetime), seals `PR_SET_DUMPABLE(0)` and Seccomp Stage 2, and only then imports `worker.main`:
 
 ```python
-"""Aurora OS Worker Bootstrap - Phase 1: Security Sealing."""
+"""Aurora OS Worker Bootstrap - Phase 4: Isolated Two-Phase Security Sealing."""
 import importlib.util
 import os
 import signal
 import sys
 
-# 1. Positively acknowledge bootstrap entry to Supervisor (Closes Event 2b)
 BOOT_ACK_FD = 5
-try:
-    os.write(BOOT_ACK_FD, b"\x02")
-    os.close(BOOT_ACK_FD)
-except OSError:
-    sys.exit(1)
-
-# 2. Directly load trusted aurora_seal native extension by canonical path
+BOOT_PRE_SEAL_READY = b"\x01"
+BOOT_RELEASE_SEAL = b"\x02"
+BOOT_ACK_SEALED = b"\x03"
 SEAL_SO_PATH = "/app/worker/aurora_seal.so"
-spec = importlib.util.spec_from_file_location("aurora_seal", SEAL_SO_PATH)
-if spec is None or spec.loader is None:
-    sys.exit(1)
-aurora_seal = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(aurora_seal)
 
-# 3. Apply permanent Seccomp Stage 2 Filter (drops execve/execveat with TSYNC)
-ret = aurora_seal.apply_stage2_seal()
-if ret != 0:
+_SEAL_MODULE = None  # Strong reference kept for lifetime of process
+
+
+def _fail(msg: str) -> None:
+    print(f"[bootstrap] fatal: {msg}", file=sys.stderr, flush=True)
     sys.exit(1)
 
-# --- SECURITY SEAL ACTIVE: No external binary can be executed from this point forward ---
 
-# 4. Register PID 1 SIGTERM signal handler
-signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(143))
+try:
+    if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+        _fail("python interpreter missing mandatory -I -S -B isolation flags")
+    if any(p in ("", "/app", "/app/worker", "/tmp") for p in sys.path):
+        _fail(f"unexpected sys.path prior to sealing: {sys.path}")
 
-# 5. Safely initialize application environment and hand over to worker.main
-sys.path.insert(0, "/app")
+    # 1. Signal pre-seal entry (dumpable == 1) and await supervisor /proc/<Pw>/exe release
+    if os.write(BOOT_ACK_FD, BOOT_PRE_SEAL_READY) != 1:
+        _fail("failed writing BOOT_PRE_SEAL_READY on FD 5")
+    release = os.read(BOOT_ACK_FD, 1)
+    if release != BOOT_RELEASE_SEAL:
+        _fail(f"expected BOOT_RELEASE_SEAL on FD 5, got {release!r}")
+
+    # 2. Directly load trusted aurora_seal native extension by canonical path
+    if os.path.islink(SEAL_SO_PATH) or os.path.realpath(SEAL_SO_PATH) != SEAL_SO_PATH:
+        _fail("aurora_seal.so must be a regular non-symlink file")
+    spec = importlib.util.spec_from_file_location("aurora_seal", SEAL_SO_PATH)
+    if spec is None or spec.loader is None:
+        _fail("failed creating ModuleSpec for aurora_seal")
+    aurora_seal = importlib.util.module_from_spec(spec)
+    sys.modules["aurora_seal"] = aurora_seal
+    try:
+        spec.loader.exec_module(aurora_seal)
+    except BaseException:
+        sys.modules.pop("aurora_seal", None)
+        raise
+    _SEAL_MODULE = aurora_seal
+
+    # 3. Re-lock non-dumpability post-exec and verify PR_GET_DUMPABLE == 0
+    if aurora_seal.set_nondumpable() != 0:
+        _fail("set_nondumpable returned nonzero")
+    if aurora_seal.get_dumpable() != 0:
+        _fail("PR_GET_DUMPABLE verification failed (expected 0)")
+
+    # 4. Apply permanent Seccomp Stage 2 Filter (kills execve/execveat, EPERM on seccomp, TSYNC)
+    if aurora_seal.apply_stage2_seal() != 0:
+        _fail("apply_stage2_seal returned nonzero")
+
+    # --- SECURITY SEAL ACTIVE: No external binary can be executed from this point forward ---
+
+    # 5. Register PID 1 SIGTERM signal handler before application imports
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(143))
+
+    # 6. Positively acknowledge completed seal and close FD 5 prior to worker.main import
+    if os.write(BOOT_ACK_FD, BOOT_ACK_SEALED) != 1:
+        _fail("failed writing BOOT_ACK_SEALED on FD 5")
+    os.close(BOOT_ACK_FD)
+except BaseException as exc:
+    _SEAL_MODULE = None
+    sys.modules.pop("aurora_seal", None)
+    if isinstance(exc, SystemExit):
+        raise
+    _fail(repr(exc))
+
+# 7. Safely initialize application environment and hand over to worker.main
+sys.path.append("/app")
 import worker.main
-sys.exit(worker.main.main())
+sys.exit(worker.main.main(["--stdio-ipc"]))
 ```
 
-*Security Invariant*: Third-party modules, tokenizer native code, and model runtimes are only imported **after** Seccomp Stage 2 is permanently active.
+*Security Invariant*: Third-party modules, tokenizer native code, and model runtimes are only imported **after** `PR_SET_DUMPABLE(0)`, Seccomp Stage 2, `SIGTERM`, and FD 5 closure are complete.
 
 ---
 
@@ -526,7 +568,7 @@ The table below tracks every file descriptor across all seven lifecycle stages:
 | **2** | Stderr Log Pipe (`log_w`) | Launcher $\to$ Child $\to$ Python | No | Bounded non-terminal stderr pipe | **Supervisor**: Drops parent copy of `log_w` immediately after spawn; owns sole `log_r` read end in dedicated reader thread.<br>**Launcher**: Closes inherited `log_w` immediately post-fork (replaces FD 2 with `/dev/null` via `dup3`/`dup2`) so no launcher descriptor keeps the pipe alive.<br>**Child / Python**: Retains FD 2 `log_w` as sole active write end; worker death closes all write ends, delivering immediate EOF so reader thread joins deterministically. |
 | **3** | `sync_write` (Sync Pipe) | Launcher $\to$ Child | **Two-hop** (`No` $\to$ `Yes`) | Bounded binary sync frames (`WORKER_FORKED`, `SANDBOX_READY`, `SANDBOX_FAILED`) | **Launcher**: Atomically writes `WORKER_FORKED(Pw)` then closes immediately post-fork **before** releasing the child.<br>**Child**: Blocked pre-barrier; sets `FD_CLOEXEC` pre-`SANDBOX_READY`; on successful `execve()`, kernel closes FD 3 via `FD_CLOEXEC`. On failed `execve()`, FD 3 remains open, child writes one terminal `SANDBOX_FAILED` (exec stage + `errno`), and `_exit(78)` closes FD 3. |
 | **4** | `gate_read` (Cgroup Gate) | Launcher | Cleared for launcher; closed pre-fork | Awaits cgroup attachment confirmation | **Launcher**: Closed immediately after reading `GATE_CONTINUE` (`0x01`) (prior to namespace unsharing). |
-| **5** | `boot_ack_write` | Child $\to$ Python Bootstrap | No | Positively acknowledges Python bootstrap entry (`0x02`) | **Launcher**: Closed immediately post-fork.<br>**Python**: Closed by Phase 4 `bootstrap.py` (or Phase 3 test harness) immediately after writing `0x02`. |
+| **5** | `boot_ack` (`UnixStream::pair()` prod / pipe `LauncherProbe`) | Supervisor $\leftrightarrow$ Python Bootstrap (prod)<br>`LauncherProbe` $\to$ Supervisor (Phase 3) | No | Production: two-phase seal barrier (`0x01` $\to$ `0x02` $\to$ `0x03`); Phase 3 `LauncherProbe`: unidirectional `0x02` (`BOOT_ACK_ENTERED`) | **Launcher**: Closed immediately post-fork.<br>**Python**: Closed by `bootstrap.py` after `0x03` (`BOOT_ACK_SEALED`) prior to `worker.main` import (or by `LauncherProbe` after `0x02`). |
 | **6** | `c2l_r` (`pdeath_c2l` Read) | Launcher | **Yes** | Awaits `TOKEN_EARLY_ARMED` / `TOKEN_ARMED` from child | **Launcher**: Closed immediately after Stage 2 handshake. |
 | **7** | `c2l_w` (`pdeath_c2l` Write)| Child | **Yes** | Sends `TOKEN_EARLY_ARMED` / `TOKEN_ARMED` to launcher | **Launcher**: Closed immediately post-fork.<br>**Child**: Closed immediately after Stage 2 handshake. |
 | **8** | `l2c_r` (`pdeath_l2c` Read) | Child | **Yes** | Awaits `TOKEN_EARLY_CONTINUE` / `TOKEN_CONTINUE` from launcher| **Launcher**: Closed immediately post-fork.<br>**Child**: Closed immediately after Stage 2 handshake. |
@@ -537,10 +579,10 @@ The table below tracks every file descriptor across all seven lifecycle stages:
 
 ### 14.1 Inherited Host-FD Elimination Protocol, FD 2 Lifecycle & Two-Hop `FD_CLOEXEC`
 Landlock does not retroactively revoke access to open descriptors. To eliminate host descriptor leakage and prevent pipe-lifetime hangs across both `execve()` boundaries:
-1. **Supervisor `pre_exec` Inheritance**: `WorkerSupervisor` creates `sync_pipe`, `gate_pipe`, `boot_ack_pipe`, and `stderr_pipe` with `O_CLOEXEC`, drops parent-side child copies immediately after `Command::spawn()`, moves `stderr_pipe` read end (`log_r`) into a dedicated worker-scoped `std::thread` reader, and in `pre_exec` duplicates child ends onto FDs `2, 3, 4, 5` (alongside `sp_worker` on FD 0) while clearing `FD_CLOEXEC` on FDs `3, 4, 5` for `execve(aurora-worker-launcher)`.
+1. **Supervisor `pre_exec` Inheritance**: `WorkerSupervisor` creates `sync_pipe`, `gate_pipe`, `stderr_pipe` with `O_CLOEXEC` and `boot_ack` (`UnixStream::pair()` in production; `pipe2` or `UnixStream::pair()` for `LauncherProbe`), drops parent-side child copies immediately after `Command::spawn()`, moves `stderr_pipe` read end (`log_r`) into a dedicated worker-scoped `std::thread` reader, and in `pre_exec` duplicates child ends onto FDs `2, 3, 4, 5` (alongside `sp_worker` on FD 0) while clearing `FD_CLOEXEC` on FDs `3, 4, 5` for `execve(aurora-worker-launcher)`.
 2. **Pre-Fork Gate & Immediate Post-Fork Launcher Closure (FD 0, FD 2, FD 3, FD 5)**: The launcher consumes and closes FD 4 (`gate_read`) before unsharing namespaces or forking. Immediately after `fork()`, the launcher parent closes FD 0 (`sp_worker`), closes its inherited FD 2 (`log_w` pipe write end, atomically replacing FD 2 with `/dev/null` via `dup2`/`dup3` so no launcher descriptor keeps `stderr_pipe` artificially alive), and closes FD 5 (`boot_ack_write`). Upon receiving `TOKEN_EARLY_ARMED` from the child on `c2l_r` (`FD 6`), the launcher parent atomically writes `WORKER_FORKED(Pw)` on FD 3 and closes FD 3 (`sync_write`) **before releasing the child** via `TOKEN_EARLY_CONTINUE` (`FD 9`) (if early-arm fails, it closes FD 3 without emitting `WORKER_FORKED` and reaps the child).
 3. **Child Setup Purge (`>= 10`) & Selective Low-FD Purge**: After `pivot_root`, `chdir("/")`, and `umount2("/put_old", MNT_DETACH)`, the child runs `close_range(10, UINT_MAX, 0)`. After `pdeath` Stage 2 closes FDs `6..=9`, the child selectively closes every remaining descriptor `>= 3` except explicitly configured `--sync-fd` (`3`) and `--boot-ack-fd` (`5`) while retaining FD 2 (`log_w`) as the sole worker-side stderr write end (when neither sync/ack flag is passed, e.g., Phase 1/2 `--test-probe-exe`, it purges all FDs `>= 3`).
-4. **Two-Hop `FD_CLOEXEC` on FD 3 & FD 2 EOF Guarantee**: Before emitting `SANDBOX_READY` and calling `execve()`, the child sets `FD_CLOEXEC` on FD 3 (`fcntl(sync_fd, F_SETFD, FD_CLOEXEC)`) while leaving FD 2 and FD 5 without `FD_CLOEXEC`. On **successful `execve()`**, the kernel atomically closes FD 3 (delivering `0`-byte EOF directly after `SANDBOX_READY`), while FD 5 passes to Phase 4 `bootstrap.py` (which writes `0x02` and calls `os.close(5)`). On **failed `execve()`**, `FD_CLOEXEC` does not execute, so the child captures `errno`, emits one terminal `SANDBOX_FAILED` (`stage = EXEC_HANDOFF`), and calls `_exit(ERR_EXEC_FAILED)` (which closes FD 3). Steady-state Python retains strictly FD `0` (`/dev/null`), FD `1` (`/dev/null`), FD `2` (sole `log_w` copy), and the duplicated IPC socket descriptor; any worker termination closes all worker-side write ends so the stderr reader observes EOF and joins deterministically.
+4. **Two-Hop `FD_CLOEXEC` on FD 3 & FD 2 EOF Guarantee**: Before emitting `SANDBOX_READY` and calling `execve()`, the child sets `FD_CLOEXEC` on FD 3 (`fcntl(sync_fd, F_SETFD, FD_CLOEXEC)`) while leaving FD 2 and FD 5 without `FD_CLOEXEC`. On **successful `execve()`**, the kernel atomically closes FD 3 (delivering `0`-byte EOF directly after `SANDBOX_READY`), while FD 5 passes to Phase 4 `bootstrap.py` (which exchanges `0x01` / `0x02` / `0x03` and calls `os.close(5)` prior to `worker.main` import). On **failed `execve()`**, `FD_CLOEXEC` does not execute, so the child captures `errno`, emits one terminal `SANDBOX_FAILED` (`stage = EXEC_HANDOFF`), and calls `_exit(ERR_EXEC_FAILED)` (which closes FD 3). Steady-state Python retains strictly FD `0` (`/dev/null`), FD `1` (`/dev/null`), FD `2` (sole `log_w` copy), and the duplicated IPC socket descriptor; any worker termination closes all worker-side write ends so the stderr reader observes EOF and joins deterministically.
 
 ### 14.2 Internal FD 3 Post-Fork Barrier & Atomic Framing Semantics
 Because FD 3 has two sequential writers (launcher parent `WORKER_FORKED(Pw)`, then worker child `SANDBOX_READY` / `SANDBOX_FAILED`), an **internal-only** launcher parent-child barrier over the Stage 1 `pdeath` pipes (`FDs 6..=9`, never exposed to or bypassable by the supervisor) strictly serializes access:
@@ -691,7 +733,7 @@ sequenceDiagram
     participant C as Worker Child
     participant P as Python Worker
 
-    S->>L: spawn(launcher) with --sandbox-root, gate_pipe, sync_pipe, boot_ack_pipe
+    S->>L: spawn(launcher) with --sandbox-root, gate_pipe, sync_pipe, boot_ack (FD 5)
     Note over S: Open pidfd_l = pidfd_open(Pl); start joined FD 2 stderr reader thread
     Note over S,L: Event 0: Cgroup Gate passed (Launcher Pl attached & verified)
     L->>C: fork() worker child Pw (PID 1 in ns); C emits TOKEN_EARLY_ARMED (7) & blocks on read(8)
@@ -701,12 +743,16 @@ sequenceDiagram
     S->>S: Bind pidfd_w = pidfd_open(Pw), verify PPid==Pl, record starttime_w & fdinfo (pidfd_l/pidfd_w live)
     Note over C: C completes namespaces, pivot_root, caps, locks, FD pruning, rlimits, Landlock, Seccomp Stage 1
     C->>S: Event 1: Set FD_CLOEXEC on FD 3 & atomic SANDBOX_READY frame on FD 3
-    C->>P: execve("/usr/bin/python3", ...)
+    C->>P: execve("/usr/bin/python3", ["-I", "-S", "-B", "/app/worker/bootstrap.py"])
     alt Successful execve()
-        Note over S: Event 2: sync_read receives immediate 0-byte EOF (FD 3 closed via FD_CLOEXEC); verify pidfd_w + starttime_w + /proc/<Pw>/status
-        P->>S: Event 2b: Write 0x02 (BOOTSTRAP_ENTERED) on FD 5 (boot_ack)
-        P->>P: Close FD 5, PR_SET_DUMPABLE(0), Stage 2 Seccomp, SIGTERM handler
-        P->>S: Event 3: HandshakeResponse over FD 0-inherited IPC stream
+        Note over S: Event 2a: sync_read receives immediate 0-byte EOF (FD 3 closed via FD_CLOEXEC)
+        P->>S: Event 2b: Write 0x01 (BOOT_PRE_SEAL_READY) on FD 5 & block in read(5, 1) (dumpable == 1)
+        S->>S: Event 2c: verify_post_exec_handoff() (/proc/<Pw>/exe, pidfd_w, starttime_w, NoNewPrivs=1, Seccomp=2)
+        S->>P: Event 3a: Write 0x02 (BOOT_RELEASE_SEAL) on FD 5
+        P->>P: Load aurora_seal.so, PR_SET_DUMPABLE(0), PR_GET_DUMPABLE==0, Stage 2 Seccomp, SIGTERM
+        P->>S: Event 3b: Write 0x03 (BOOT_ACK_SEALED) on FD 5 & os.close(5) (before worker.main)
+        Note over S: Read 0x03 + EOF on FD 5 within shared handshake_timeout deadline
+        P->>S: Event 4: HandshakeResponse over FD 0-inherited IPC stream
         Note over S: Worker is fully operational and Ready for turns
     else Failed execve() (FD 3 remains open)
         C->>S: Terminal SANDBOX_FAILED(stage=0x02 EXEC_HANDOFF, err_code=78, os_errno, diag) on FD 3

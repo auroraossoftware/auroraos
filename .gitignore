@@ -5,3 +5,6 @@
 **/__pycache__/
 *.pyc
 *.pyo
+
+# Generated native worker sealing extension
+worker/aurora_seal.so

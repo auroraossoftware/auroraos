@@ -1,8 +1,8 @@
 # Milestone 10c Plan: Sandbox Implementation
 
 * **Plan Status:** Approved
-* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 Entry Gate Satisfied (Not Yet Started)
-* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Phase 4's sequential entry gate is satisfied and Phase 4 is eligible for entry; Phase 4 has **not** started and its requirements remain incomplete.
+* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 In Progress (Gates 0 & 1 Complete; Gates 2–5 Pending)
+* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Phase 4 Gate 0 (documentation amendments) and Gate 1 (`aurora_seal` native extension) are complete and verified; Gates 2–5 (`bootstrap.py`, launcher/bundle validation, two-phase FD 5 barrier, and E2E integration) await separate authorization.
 * **Date:** 2026-11-23
 * **Last Updated:** 2026-12-07
 * **Authoritative Architecture Context:**
@@ -46,7 +46,7 @@ flowchart TD
     
     P3["Phase 3: Supervisor & Resource Integration<br>- Surgical launcher FD/sync/sandbox-root/rlimit updates<br>- Cgroup v2 (systemd >= 253 scope or delegated subtree)<br>- Gate + bounded FD 3 sync + FD 5 reserved<br>- Joined stderr thread, M9 preservation & fixed test harness"]
     
-    P4["Phase 4: Python Bootstrap Integration<br>- Isolated invocation: python3 -I -S -B /app/worker/bootstrap.py<br>- Bootstrap FD 5 ack + sys.path(/app) + PR_SET_DUMPABLE(0)<br>- Native aurora_seal C extension (Stage 2)<br>- SIGTERM handler & FD 0 IPC handshake"]
+    P4["Phase 4: Python Bootstrap Integration<br>- Isolated invocation: python3 -I -S -B /app/worker/bootstrap.py<br>- Canonical /app/worker bundle & TOCTOU validation<br>- Bidirectional FD 5 barrier (0x01 -> exe verify -> 0x02 -> seal -> 0x03)<br>- Native aurora_seal C extension (Stage 2 + Dumpable(0))<br>- SIGTERM handler & FD 0 IPC handshake"]
 
     P1 --> P2 --> P3 --> P4
 ```
@@ -315,7 +315,7 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
      | **2** | `log_w` (stderr log pipe) | Retained by worker child and Python as sole active write end; **launcher parent closes its inherited FD 2 copy immediately post-fork** (replacing FD 2 with `/dev/null` via `dup2`/`dup3`); supervisor owns `log_r` in a dedicated reader thread that hits EOF on worker exit and joins deterministically. |
      | **3** | `sync_write` (sync pipe) | Preserved into launcher and worker child until successful `execve()` closes it via `FD_CLOEXEC`; strictly serialized across launcher parent then child by the internal post-fork barrier. |
      | **4** | `gate_read` (cgroup gate) | Consumed by launcher before namespace creation/`fork()`; closed immediately after reading `GATE_CONTINUE` (`0x01`). |
-     | **5** | `boot_ack_write` (boot ack) | Preserved through launcher `execve()` and worker `execve()` so Phase 4 bootstrap (or Phase 3 fixed test harness) can emit `0x02` (`BOOTSTRAP_ENTERED`). |
+     | **5** | `boot_ack` (FD 5) | Preserved through launcher `execve()` and worker `execve()`. Phase 3 fixed `LauncherProbe` test harness uses unidirectional `0x02` (`BOOT_ACK_ENTERED`) + `close(5)`. Phase 4 production Python uses bidirectional `UnixStream::pair()` (`BOOT_PRE_SEAL_READY = 0x01` $\to$ `BOOT_RELEASE_SEAL = 0x02` $\to$ `BOOT_ACK_SEALED = 0x03` + `close(5)`). |
      | **6–9** | `pdeath` handshake pipes | Existing Phase 1 two-stage parent-death synchronization descriptors (`c2l_r`, `c2l_w`, `l2c_r`, `l2c_w`). |
      | **$\ge 10$** | Setup / `signalfd` handles | Launcher setup/reaper descriptors; closed before confinement (`restore_for_child` / `close_range(10, UINT_MAX, 0)`), never leaked into confined worker. |
 
@@ -326,7 +326,7 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
      4. Worker child (blocked immediately after fork on `pdeath` Stage 1 until released) proceeds only after `TOKEN_EARLY_CONTINUE`: runs `close_range(10, UINT_MAX, 0)` after `pivot_root`, completes `pdeath` Stage 2 (closing FDs `6..=9`), and **selectively closes** any remaining descriptor `>= 3` except configured `sync_fd` (FD 3) and `boot_ack_fd` (FD 5) while keeping FD 2 (`log_w`) as the sole worker-side stderr write end (retaining full `purge_setup_fds(3)` when neither flag is set).
      5. Worker child retains FD 2, FD 3, and FD 5 while applying capability purge, security locks, MDWE, child `setrlimit`, Landlock, and Seccomp Stage 1 (atomically emitting `SANDBOX_FAILED` with `failure_stage = 0x01` `PRE_READINESS` on pre-readiness failure).
      6. Worker child marks FD 3 with `FD_CLOEXEC` (`fcntl(sync_fd, F_SETFD, FD_CLOEXEC)`) immediately before atomically emitting `SANDBOX_READY` and calling `execve()`.
-     7. FD 2 and FD 5 remain without `FD_CLOEXEC` across `execve()`, allowing Phase 4 `bootstrap.py` (or the Phase 3 fixed test harness) to write `0x02` and close FD 5 while retaining FD 2 until worker termination.
+     7. FD 2 and FD 5 remain without `FD_CLOEXEC` across `execve()`. Phase 3 `LauncherProbe` writes `0x02` (`BOOT_ACK_ENTERED`) and closes FD 5; Phase 4 production `bootstrap.py` executes the bidirectional FD 5 barrier (`0x01` `BOOT_PRE_SEAL_READY` $\to$ supervisor `/proc/<Pw>/exe` verification $\to$ `0x02` `BOOT_RELEASE_SEAL` $\to$ `PR_SET_DUMPABLE(0)` + Stage 2 sealing $\to$ `0x03` `BOOT_ACK_SEALED` + `close(5)`) while retaining FD 2 until worker termination.
      8. **Dual `execve()` Outcomes on FD 3**: On **successful `execve()`**, the kernel atomically closes FD 3 via `FD_CLOEXEC`, delivering immediate `0`-byte `EOF` after `SANDBOX_READY` (successful exec handoff; Milestone 2). On **failed `execve()`**, `FD_CLOEXEC` does not execute, so the child captures `errno`, atomically writes one terminal `SANDBOX_FAILED` frame (`failure_stage = 0x02` `EXEC_HANDOFF`, `err_code = ERR_EXEC_FAILED` (`78`), `os_errno = errno`, bounded diagnostic), and calls `_exit(78)` (closing FD 3); supervisor must classify this as a startup failure and never as successful handoff. Separately, worker exit closes the sole FD 2 write end, delivering immediate EOF to the stderr reader thread even before/regardless of `Pl` reaping.
      9. The Python worker receives IPC exclusively through **FD 0** (`socket.fromfd(0, ...)`); documentation and code must not assume `socket.fromfd(0, ...)` produces FD 3 or describe IPC as initializing over FD 3.
 
@@ -419,8 +419,9 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
        - All other transitions and inputs **fail closed** (kill & reap `Pl`, clean up `--sandbox-root` and cgroup): `EOF` before `SANDBOX_READY` (including unframed `0`-byte `EOF`), unknown `magic`/`version`/`msg_type`/`failure_stage`, stage mismatch (`stage=0x02` before `READY` or `stage=0x01` after `READY`), duplicate `WORKER_FORKED`, duplicate `SANDBOX_READY`, duplicate `SANDBOX_FAILED`, any frame after `SANDBOX_FAILED`, trailing non-EOF bytes, `payload_len > 518`, length mismatches, truncated frames, or timeouts. `SANDBOX_FAILED` must never be interpreted as successful handoff.
    - **Pidfd-Anchored External Identity & PID-Reuse Proof (`Pw` vs. `Pl`)**:
      - Numeric PID `Pw` alone is never permanent, and `pidfd_l` liveness alone does **not** prove `Pl` has not reaped `Pw`. Identity protection requires no extra descriptors or supervisor handshakes and follows this eight-step proof: (1) `Pl` is anchored by supervisor-owned `pidfd_l = pidfd_open(Pl, 0)` while `Child` stays un-reaped; (2) `WORKER_FORKED(Pw)` is emitted by trusted launcher parent `Pl`; (3) each launcher generation executes `fork()` once (`main.rs`), creating **exactly one worker child** and never creating another child during that generation; (4) supervisor opens `pidfd_w = pidfd_open(Pw, 0)` for reported host PID `Pw`; (5) supervisor verifies `/proc/<Pw>/status` reports `PPid == Pl`; (6) supervisor records `starttime_w` (field 22 of `/proc/<Pw>/stat`) and validates `/proc/self/fdinfo/<pidfd_w>` binds `Pid: <Pw>`; (7) supervisor checks `poll(pidfd_l, POLLIN, 0) == 0` and `poll(pidfd_w, POLLIN, 0) == 0` around procfs inspection; (8) subsequent verification (`NoNewPrivs: 1`, `Seccomp: 2`, `/proc/<Pw>/cgroup` after Milestone 2) remains anchored to `pidfd_w` and `starttime_w`. Because `Pl` remains live (`pidfd_l` live) and creates only one worker child per generation, no unrelated process reusing numeric PID `Pw` can ever pass `PPid == Pl`, and continuous `pidfd_w` liveness proves `Pw` was not recycled during capture. Any exited `pidfd_w` (`POLLIN`) or `starttime_w` mismatch fails closed. (`Pl` stays unconfined and never reports `NoNewPrivs: 1` / `Seccomp: 2`.)
-   - **Milestones 3 & 4 (Phase 3 Test Harness vs. Phase 4 Production Bootstrap)**:
-     - **Milestone 3 (Boot Ack on FD 5)**: FD 5 is reserved, preserved across `execve()`, and exercised in Phase 3 by the fixed in-tree test harness (`0x02` + `close(5)`). Production Python `worker/bootstrap.py` acknowledgement is implemented in Phase 4.
+   - **Milestones 3 & 4 (Phase 3 `LauncherProbe` Harness vs. Phase 4 Production Bootstrap)**:
+     - **Explicit Protocol Selection**: `WorkerSupervisor` selects the Phase 3 unidirectional `0x02` (`BOOT_ACK_ENTERED`) protocol **strictly** when `test_spawner` is `TestSpawnerConfig::LauncherProbe` (`aurora-dummy-probe`). All production launches (`test_spawner.is_none()`) unconditionally enforce the Phase 4 bidirectional FD 5 barrier (`BOOT_PRE_SEAL_READY` $\to$ `/proc/<Pw>/exe` verification $\to$ `BOOT_RELEASE_SEAL` $\to$ `BOOT_ACK_SEALED` + EOF).
+     - **Milestone 3 (Boot Barrier & Seal Confirmation on FD 5)**: FD 5 is reserved, preserved across `execve()`, and exercised in Phase 3 by the fixed in-tree `LauncherProbe` harness (`0x02` + `close(5)`). In Phase 4 production (`bootstrap.py`), FD 5 is a `UnixStream::pair()` carrying `0x01` (`BOOT_PRE_SEAL_READY`), supervisor `0x02` (`BOOT_RELEASE_SEAL`), and `0x03` (`BOOT_ACK_SEALED`) followed by `close(5)` / EOF within the single shared `handshake_timeout` deadline.
      - **Milestone 4 (Operational IPC Handshake)**: Worker initializes IPC from **FD 0** and transmits `HandshakeResponse(status="ready")`.
 
 4. **Phase 3 Fixed Test Harness & M9 Test Compatibility**:
@@ -534,65 +535,85 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 
 ## 6. Phase 4 — Python Bootstrap Integration
 
-* **Phase 4 Entry Status:** **Entry Gate Satisfied / Ready for Entry (Not Started; Requirements Not Complete)** — Phases 1, 2, and 3 are Complete and Accepted (Phase 3 accepted 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Phase 4 has **not** started and none of its deliverables or acceptance criteria are complete.
+* **Phase 4 Entry Status:** **In Progress (Gates 0 & 1 Complete; Gates 2–5 Pending Authorization)** — Phases 1, 2, and 3 are Complete and Accepted (Phase 3 accepted 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Gate 0 (documentation) and Gate 1 (`aurora_seal.c`, `Makefile`, `.gitignore`, isolated native tests) are complete; Gates 2–5 remain unimplemented.
 
 ### 6.1 Objectives
-1. Implement isolated Python interpreter invocation:
-   - Launch command: `/usr/bin/python3 -I -S -B /app/worker/bootstrap.py`.
+1. **Implement Isolated Python Interpreter Invocation & Canonical Bundle Deployment**:
+   - Launcher production `execve()` (`probe_exe.is_none()`): `/usr/bin/python3 -I -S -B /app/worker/bootstrap.py` (`argv = ["/usr/bin/python3", "-I", "-S", "-B", "/app/worker/bootstrap.py"]`).
    - Sanitize environment variables: retain strictly `PYTHONUNBUFFERED=1`, `LC_ALL=C.UTF-8`, `LANG=C.UTF-8`.
-2. Construct trusted native sealing module `aurora_seal`:
-   - Implement `worker/aurora_seal.c` exposing `apply_stage2_seal()`, `set_nondumpable()`, and `get_dumpable()`.
-   - In `apply_stage2_seal()`: install Seccomp Stage 2 filter permanently mapping `SYS_execve` and `SYS_execveat` to `SECCOMP_RET_KILL_PROCESS` with `SECCOMP_FILTER_FLAG_TSYNC`.
-   - Build native shared object `/app/worker/aurora_seal.so`.
-3. Construct trusted Python bootstrap script `worker/bootstrap.py` following this authoritative initialization sequence:
-   1. Start Python using the approved isolated invocation (`/usr/bin/python3 -I -S -B /app/worker/bootstrap.py` with sanitized environment). Note that `-I` ignores `PYTHONPATH` and the working directory, and invoking `/app/worker/main.py` directly would not add `/app` to `sys.path`; therefore `bootstrap.py` is solely responsible for inserting `/app` into `sys.path` after sealing.
-   2. Enter `worker/bootstrap.py`, acknowledge bootstrap entry (Startup Milestone 3) by writing `0x02` (`BOOTSTRAP_ENTERED`) to FD 5 (`boot_ack_write`) and closing FD 5, and load `/app/worker/aurora_seal.so` directly via `importlib.util` (`spec_from_file_location`, `module_from_spec`, `exec_module`), bypassing ambient `sys.path`. Do not load application modules or third-party dependencies.
-   3. Call `aurora_seal.set_nondumpable()`, which invokes `prctl(PR_SET_DUMPABLE, 0)` (permitted by Seccomp Stage 1 strictly for `arg2 == 0`), re-locking non-dumpability after Linux resets dumpability to `1` on ordinary `execve()`.
-   4. Call `aurora_seal.get_dumpable()` and require `PR_GET_DUMPABLE == 0`. Abort startup immediately (`sys.exit(1)`) if the operation fails or the returned value is nonzero.
-   5. Call `aurora_seal.apply_stage2_seal()` exactly once to install the permanent `SYS_execve`/`SYS_execveat` restriction (`SECCOMP_RET_KILL_PROCESS` with `SECCOMP_FILTER_FLAG_TSYNC`).
-   6. Register the PID 1 `SIGTERM` handler (`signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))`).
-   7. Only after steps 1–6 complete (closing the bounded post-exec, pre-bootstrap dumpability exposure window during which untrusted application code, third-party dependencies, and model weights are strictly prohibited), insert `/app` into `sys.path`, import `worker.main`, and hand over control to `worker.main.main()`.
-4. Adapt `worker/main.py` and Protocol Handshake:
-   - Initialize the IPC socket from **FD 0** via `socket.fromfd(0, ...)` (without assuming a fixed duplicate FD number) and redirect FD 0 to `/dev/null`.
-   - Transmit `HandshakeResponse(status="ready")` over the inherited IPC stream (Startup Milestone 4).
+   - **Canonical Application-Bundle Deployment Model**:
+     - Canonical production path: `/usr/lib/aurora-ai` (containing `/usr/lib/aurora-ai/worker/{__init__.py, bootstrap.py, aurora_seal.so, main.py, protocol.py}`).
+     - Supervisor bundle resolution (`resolve_app_dir()` when `test_spawner.is_none()`): checks explicit `SupervisorConfig::app_dir` (`--app-dir`), adjacent `<exe_dir>/worker-bundle` (or `../worker-bundle`), canonical `/usr/lib/aurora-ai`, and `working_dir` **only** if `<working_dir>/worker/bootstrap.py` and `<working_dir>/worker/aurora_seal.so` exist; fails closed pre-spawn (`SandboxUnavailable`, zero restart-budget burn) if absent.
+     - Rootfs scoping & TOCTOU protections (`crates/aurora-worker-launcher/src/rootfs.rs`): in production mode (`probe_exe.is_none()`), create `/app` (`0555`) and bind-mount **only `<app_dir>/worker` read-only onto `/app/worker`** (never exposing `.git`, `crates/`, `docs/`, or `target/`). Immediately after read-only bind-mount/`pivot_root`, verify `/app/worker` and all 5 required files via `symlink_metadata()`/`fstat`: zero symlinks permitted, regular files/dir only, owned by supervisor/launcher EUID or UID `0`, no group/world write bits (`mode & 0o022 == 0`), `statvfs("/app/worker")` lacks `ST_NOEXEC` (required for `dlopen` of `aurora_seal.so`), and `/app/worker/aurora_seal.so` begins with a valid ELF64 `ET_DYN` `EM_X86_64` header; fail closed (`ERR_ROOTFS_FAILED` / `SANDBOX_FAILED(PRE_READINESS)`) on any violation.
+2. **Construct Trusted Native Sealing Module `aurora_seal`**:
+   - Implement `worker/aurora_seal.c` using Python's Stable ABI (`#define Py_LIMITED_API 0x030A0000`, `#define PY_SSIZE_T_CLEAN`) exposing **exactly** `set_nondumpable()`, `get_dumpable()`, and `apply_stage2_seal()`.
+   - Build via `worker/Makefile` pinning `PYTHON ?= /usr/bin/python3` (deriving include directory via `$(PYTHON)`'s `sysconfig.get_path('include')` to prevent host `PATH` Python version skew), hardening flags (`-std=c11 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now,-z,noexecstack`), and **no** `-lpython*` linkage; add `worker/aurora_seal.so` to `.gitignore`.
+   - **Dumpability Protection**: `set_nondumpable()` calls `prctl(PR_SET_DUMPABLE, 0UL, 0UL, 0UL, 0UL)` and verifies `prctl(PR_GET_DUMPABLE, 0UL, 0UL, 0UL, 0UL) == 0`; `get_dumpable()` returns `prctl(PR_GET_DUMPABLE, 0UL, 0UL, 0UL, 0UL)`. **Never** call `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS`, or `PR_SET_SECCOMP` from `aurora_seal.c` (Stage 1 denies them with `EPERM`).
+   - **Seccomp Stage 2 Policy**: Install via `syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog)`:
+     - Validate `arch == AUDIT_ARCH_X86_64` -> otherwise `SECCOMP_RET_KILL_PROCESS`.
+     - Kill `__X32_SYSCALL_BIT` (`nr & 0x40000000`) -> `SECCOMP_RET_KILL_PROCESS`.
+     - Kill `SYS_execve` and `SYS_execveat` -> `SECCOMP_RET_KILL_PROCESS`.
+     - Deny subsequent `SYS_seccomp` calls -> `SECCOMP_RET_ERRNO(EPERM)`.
+     - Return `SECCOMP_RET_ALLOW` for all other syscalls (preserving cumulative Stage 1 restrictions).
+   - **Fail-Closed C API & Idempotency**: Every native error—including any `seccomp(..., TSYNC, ...)` return `!= 0`—must raise a Python exception (`NULL` return, never returning an ignorable integer error code). On success, `set_nondumpable()` and `apply_stage2_seal()` return `0`. Track process-local atomic state (`_Atomic int g_stage2_sealed`) set strictly after `seccomp()` returns `0` so repeated `apply_stage2_seal()` calls verify `get_dumpable == 0` and return `0` idempotently; **never** treat `EPERM` from `seccomp()` as proof of prior sealing.
+3. **Construct Trusted Python Bootstrap Script `worker/bootstrap.py` & Two-Phase FD 5 Handshake**:
+   - Eliminate the post-exec `/proc/<Pw>/exe` vs. `PR_SET_DUMPABLE(0)` race deterministically via a bidirectional `UnixStream::pair()` on **FD 5** (`boot_ack`) in production mode (`test_spawner.is_none()`), sharing one bounded `handshake_timeout` deadline across FD 3, FD 5, `/proc/<Pw>/exe`, and FD 0 IPC:
+   1. Start Python via `/usr/bin/python3 -I -S -B /app/worker/bootstrap.py` with sanitized `env_clean` (`mm->dumpable` resets to `1` across `execve()`, FD 3 closes via `FD_CLOEXEC`).
+   2. Verify `sys.flags.isolated`, `no_site`, and `dont_write_bytecode`, and verify `sys.path` contains only stdlib paths (never `/tmp` or `/app`). Do **not** import application modules or third-party dependencies.
+   3. Write `0x01` (`BOOT_PRE_SEAL_READY`) to FD 5 and block in `os.read(5, 1)` while `mm->dumpable == 1`.
+   4. Supervisor reads `0x01` on FD 5, runs `verify_post_exec_handoff()` (`pidfd_w`, `starttime_w`, `PPid == Pl`, `NoNewPrivs == 1`, `Seccomp == 2`, `/proc/<Pw>/exe` `(st_dev, st_ino)`) and `verify_worker_membership()` deterministically while `dumpable == 1`, then writes `0x02` (`BOOT_RELEASE_SEAL`) to FD 5 (or drops FD 5 on any failure so `bootstrap.py` hits EOF and aborts without sealing).
+   5. On receiving `0x02`, `bootstrap.py` loads `/app/worker/aurora_seal.so` via `importlib.util` (`spec_from_file_location`, `module_from_spec`, `exec_module`, verifying `realpath` and keeping a module-level strong reference to the loaded `aurora_seal` module), calls `aurora_seal.set_nondumpable()`, asserts `aurora_seal.get_dumpable() == 0`, calls `aurora_seal.apply_stage2_seal() == 0`, and registers `SIGTERM` (`signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))`).
+   6. Only after sealing and `SIGTERM` setup succeed, `bootstrap.py` writes `0x03` (`BOOT_ACK_SEALED`) to FD 5 and calls `os.close(5)`. Wrap Steps 2–6 in fail-closed exception handling (`stderr` + `sys.exit(1)` without writing `0x03`).
+   7. Supervisor reads `0x03` and awaits `0`-byte EOF on FD 5 within the shared `handshake_timeout` deadline (treating missing, premature, or trailing FD 5 data as startup failure; optionally inspecting `/proc/<Pw>/status` `Seccomp_filters` / `task_dump_owner()` UID shift).
+   8. Only after Steps 1–6 complete does `bootstrap.py` call `sys.path.append("/app")`, import `worker.main`, and hand over control to `worker.main.main(["--stdio-ipc"])`.
+4. **Adapt `worker/main.py` and Protocol Handshake**:
+   - Accept `["--stdio-ipc"]` from `bootstrap.py` (preserving legacy CLI and 25/25 unit tests), initialize the IPC socket from **FD 0** via `socket.fromfd(0, ...)` (without assuming a fixed duplicate FD number), and redirect FD 0 to `/dev/null`.
+   - Transmit `HandshakeResponse(status="ready")` over the inherited IPC stream (Milestone 4).
    - Process reasoning turns and capability proposals within full confinement.
-5. Execute End-to-End Sandbox Verification:
+5. **Execute End-to-End Sandbox Verification**:
    - Verify complete startup and handshake under full sandboxing.
-   - Confirm that external binary execution attempts (`os.system`, `subprocess.Popen`, raw `execve`) result in immediate process termination by Seccomp Stage 2.
+   - Confirm direct `SYS_execve` and `SYS_execveat` attempts on Landlock-permitted `/usr/bin/python3` (without `fork`/`vfork`/`clone`) terminate immediately via `SIGSYS` from Seccomp Stage 2, and subsequent `SYS_seccomp` calls return `EPERM` (using a valid `sock_fprog`).
    - Verify all 4 vertical slice capabilities (`sys.cpu.read`, `sys.memory.read`, `proc.list`, `fs.file.read`) function deterministically.
 
 ### 6.2 Exact Expected Deliverables
-- `worker/bootstrap.py`: Trusted bootstrap script with post-exec `PR_SET_DUMPABLE(0)` re-lock, `PR_GET_DUMPABLE == 0` verification, and Seccomp Stage 2 sealing.
-- `worker/aurora_seal.c`: Native C sealing extension source (`apply_stage2_seal`, `set_nondumpable`, `get_dumpable`).
-- `worker/Makefile` (or build script): Build pipeline compiling `aurora_seal.so`.
-- `worker/main.py`: Updated steady-state worker runtime compatible with bootstrap.
+- `worker/aurora_seal.c`: Native C sealing extension source (`Py_LIMITED_API 0x030A0000`; `set_nondumpable`, `get_dumpable`, `apply_stage2_seal`).
+- `worker/Makefile`: Hardened build pipeline compiling `aurora_seal.so` against pinned `/usr/bin/python3`.
+- `.gitignore`: Ignore rule for generated `worker/aurora_seal.so`.
+- `worker/bootstrap.py`: Trusted bootstrap script with two-phase FD 5 barrier, strong `aurora_seal` reference, post-exec `PR_SET_DUMPABLE(0)` re-lock, `PR_GET_DUMPABLE == 0` verification, and Seccomp Stage 2 sealing before `sys.path.append("/app")`.
+- `worker/main.py`: Updated steady-state worker runtime compatible with `bootstrap.py` (`["--stdio-ipc"]`).
+- `crates/aurora-worker-launcher/src/{main.rs,rootfs.rs,sync.rs}`: Production `-I -S -B /app/worker/bootstrap.py` invocation, scoped RO `/app/worker` mount + TOCTOU/symlink/`noexec`/ELF validation, and FD 5 barrier tokens (`BOOT_PRE_SEAL_READY`, `BOOT_RELEASE_SEAL`, `BOOT_ACK_SEALED`).
+- `crates/aurora-ai/src/{supervisor.rs,sync_client.rs,main.rs}`: Bidirectional FD 5 `UnixStream::pair()` barrier, explicit production vs. `LauncherProbe` FD 5 protocol selection, shared `handshake_timeout` deadline, `resolve_app_dir()`, and `--app-dir` CLI flag.
 - `crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs`: Comprehensive end-to-end integration test suite.
 
 ### 6.3 Proposed Source Files
-- `worker/bootstrap.py`
 - `worker/aurora_seal.c`
 - `worker/Makefile`
+- `.gitignore`
+- `worker/bootstrap.py`
 - `worker/main.py`
+- `crates/aurora-worker-launcher/src/{main.rs,rootfs.rs,sync.rs}`
+- `crates/aurora-ai/src/{supervisor.rs,sync_client.rs,main.rs}`
 - `crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs`
 
 ### 6.4 Dependencies
-- Python 3.10+ runtime.
-- C compiler (`gcc` or `clang`) with Python header files.
-- Linux kernel with Seccomp-BPF support.
+- Python 3.10+ runtime (`/usr/bin/python3` 3.12.3 on host; Stable ABI `0x030A0000`).
+- C compiler (`gcc` or `clang`) with matching Python header files (`sysconfig`).
+- Linux kernel with Seccomp-BPF support (`TSYNC`).
 
 ### 6.5 Security Invariants
-- Application modules, third-party libraries, and model weights are strictly prohibited during the bounded post-exec, pre-bootstrap dumpability exposure window and are imported **only after** `PR_SET_DUMPABLE(0)` is set, `PR_GET_DUMPABLE == 0` is verified, and Seccomp Stage 2 seal is active.
-- `SYS_execve` and `SYS_execveat` are permanently sealed with `SECCOMP_FILTER_FLAG_TSYNC`.
+- Application modules, third-party libraries, and model weights are strictly prohibited during the bounded post-exec window while `mm->dumpable == 1` and are imported **only after** `verify_post_exec_handoff()`, `PR_SET_DUMPABLE(0)`, `PR_GET_DUMPABLE == 0`, Stage 2 seal, `SIGTERM` registration, and `BOOT_ACK_SEALED` (`0x03`) closure of FD 5.
+- `SYS_execve` and `SYS_execveat` are permanently sealed with `SECCOMP_FILTER_FLAG_TSYNC`, and subsequent `SYS_seccomp` calls return `EPERM`.
 - PID 1 `SIGTERM` handler is active before application execution.
-- Bootstrap acknowledgement FD 5 is closed immediately after write.
-- Steady-state worker retains only FD 0 (`/dev/null`), FD 1 (`/dev/null`), FD 2 (stderr pipe), and the duplicated IPC stream descriptor.
+- FD 5 is closed before importing `worker.main`; steady-state worker retains only FD 0 (`/dev/null`), FD 1 (`/dev/null`), FD 2 (stderr pipe), and the duplicated IPC stream descriptor.
+- `WorkerSupervisor` uses the bidirectional FD 5 seal barrier unconditionally whenever `test_spawner.is_none()` (production); missing, premature, or unsealed FD 5 states fail closed and never reach `WorkerState::Ready`.
 
 ### 6.6 Tests and Verification
-- Verify `bootstrap.py` loads `aurora_seal` under `-I -S -B`.
-- Verify `bootstrap.py` sets `PR_SET_DUMPABLE(0)`, verifies `PR_GET_DUMPABLE == 0`, and applies Stage 2 seal before application imports.
-- Verify `os.system("ls")` or `subprocess.run(...)` immediately kills worker via Seccomp Stage 2.
+- Verify `aurora_seal.so` builds cleanly with `-Wall -Wextra -Werror`, loads under `/usr/bin/python3 -I -S -B`, sets/reads `PR_GET_DUMPABLE == 0`, installs Stage 2 in an isolated child, kills direct `SYS_execve` and `SYS_execveat` (without `fork`/`clone`), returns `EPERM` on subsequent `SYS_seccomp`, and enforces idempotency without treating `EPERM` as prior sealing.
+- Verify `bootstrap.py` enforces isolated flags, executes the two-phase FD 5 barrier, seals before `sys.path.append("/app")` / `worker.main`, and prevents FD 5 ack on any sealing failure.
+- Verify direct `os.execve("/usr/bin/python3", ...)` and `os.execve(fd, ...)` (`execveat`) in staged confined workers terminate with `SIGSYS` from Stage 2 (distinguished via a Stage-1-only control exiting `42`), and post-seal `SYS_seccomp` with valid `sock_fprog` returns `EPERM`.
+- Verify `/proc/<Pw>/status` reflects `Seccomp_filters` increment on Linux `>= 5.9` and `task_dump_owner()` UID shift when `dumpable == 0` (noting Linux `/proc/<pid>/status` exposes `Seccomp_filters` and owner UID rather than a literal `Dumpable:` text field).
 - Verify sending `SIGTERM` to worker exits cleanly with status 143.
-- Verify end-to-end reasoning turn flow and capability proposals succeed over socketpair IPC.
+- Verify end-to-end reasoning turn flow and all 4 capability proposals succeed over socketpair IPC.
 - Verify existing 25/25 Python test suite passes unmodified.
 
 ### 6.7 Acceptance Criteria
@@ -635,7 +656,13 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 [Phase 3.6: Host-Dependent Systemd (>= 253) & Delegated-Cgroup Verification] (Accepted 2026-12-07 @ 0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4)
        |
        v (Verification Gate SATISFIED: 299 passed + both live CloudLab host cgroup tests passed)
-[Phase 4: Python Bootstrap, Dumpability Verification, aurora_seal & Full Sandbox Verification] (Entry Gate Met; Not Yet Started)
+[Phase 4.0: Documentation Amendments (m10c-plan & m10b-sandbox-design)] (Gate 0)
+       |
+       v
+[Phase 4.1: Native aurora_seal.c, worker/Makefile & .gitignore] (Gate 1)
+       |
+       v
+[Phase 4.2–4.5: bootstrap.py, Launcher/Bundle Validation, Two-Phase FD 5 Barrier & E2E Tests] (Gates 2–5: Pending)
        |
        v (Verification Gate: m10c_end_to_end_sandbox_tests pass & 25/25 Python tests pass)
 [Milestone 10c Complete -> Handover to M10d Adversarial Verification]
