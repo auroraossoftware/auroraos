@@ -598,6 +598,13 @@ impl DelegatedCgroupBackend {
         }
     }
 
+    /// Test-only: overrides `/sys/fs/cgroup` root so integration tests can deterministically
+    /// simulate unavailable delegated cgroup fallback without affecting systemd D-Bus paths.
+    #[doc(hidden)]
+    pub fn set_cgroup_fs_root_for_test(&mut self, root: PathBuf) {
+        self.cgroup_fs_root = root;
+    }
+
     /// Discovers and validates the writable non-root delegated cgroup v2 subtree.
     pub fn discover_delegated_root(&self, explicit: Option<&Path>) -> Result<PathBuf, CgroupError> {
         let candidate = if let Some(path) = explicit {
@@ -908,6 +915,12 @@ impl CgroupManager {
 
     pub fn has_systemd_connection(&self) -> bool {
         self.systemd.has_active_connection()
+    }
+
+    /// Test-only: overrides the delegated backend's cgroupfs root for deterministic fallback tests.
+    #[doc(hidden)]
+    pub fn set_delegated_cgroup_fs_root_for_test(&mut self, root: PathBuf) {
+        self.delegated.set_cgroup_fs_root_for_test(root);
     }
 
     fn effective_dbus_timeout(dbus_timeout_override: Option<Duration>) -> Duration {

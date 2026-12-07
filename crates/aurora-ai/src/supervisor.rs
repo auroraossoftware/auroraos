@@ -556,6 +556,14 @@ impl WorkerSupervisor {
         self.cgroup_manager.has_systemd_connection()
     }
 
+    /// Test-only: overrides the delegated backend's cgroupfs root so integration tests can
+    /// deterministically exercise systemd failure + delegated fallback refusal on any host.
+    #[doc(hidden)]
+    pub fn set_test_delegated_cgroup_fs_root(&mut self, root: PathBuf) {
+        self.cgroup_manager
+            .set_delegated_cgroup_fs_root_for_test(root);
+    }
+
     /// Returns the active generation's cgroup directory, if any.
     pub fn active_cgroup_dir(&self) -> Option<&Path> {
         self.active_cgroup.as_ref().map(|h| h.cgroup_dir.as_path())

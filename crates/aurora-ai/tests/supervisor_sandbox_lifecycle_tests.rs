@@ -108,6 +108,7 @@ fn test_strict_mode_default_refuses_without_cgroups_and_forbids_legacy_bypass() 
     let real_strict = make_probe_config(SandboxMode::Strict, vec!["phase3-harness", "ready"])
         .with_dbus_address_override("unix:path=/nonexistent/aurora-no-bus.sock");
     let mut sup2 = WorkerSupervisor::new(real_strict);
+    sup2.set_test_delegated_cgroup_fs_root(PathBuf::from("/nonexistent/aurora-no-cgroupfs"));
     let err2 = sup2.start().unwrap_err();
     match &err2 {
         SupervisorError::SandboxUnavailable(msg) => {
@@ -1166,6 +1167,7 @@ fn test_supervisor_systemd_timeout_keeps_gate_closed_reaps_launcher_and_preserve
         .with_dbus_address_override(broker.address.clone())
         .with_dbus_timeout_override(Duration::from_millis(250));
     let mut sup = WorkerSupervisor::new(cfg);
+    sup.set_test_delegated_cgroup_fs_root(PathBuf::from("/nonexistent/aurora-no-cgroupfs"));
     let t0 = Instant::now();
     let err = sup.start().unwrap_err();
     let elapsed = t0.elapsed();
@@ -1196,6 +1198,7 @@ fn test_supervisor_systemd_timeout_keeps_gate_closed_reaps_launcher_and_preserve
     .with_dbus_address_override(broker.address.clone())
     .with_dbus_timeout_override(Duration::from_millis(250));
     let mut sup2 = WorkerSupervisor::new(cfg2);
+    sup2.set_test_delegated_cgroup_fs_root(PathBuf::from("/nonexistent/aurora-no-cgroupfs"));
     sup2.start().unwrap();
     let caller = CallerIdentity::principal("u1");
     assert!(matches!(
