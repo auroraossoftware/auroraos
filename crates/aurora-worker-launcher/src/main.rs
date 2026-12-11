@@ -35,8 +35,8 @@ use aurora_worker_launcher::pdeath::{
 };
 use aurora_worker_launcher::reaper::SignalContext;
 use aurora_worker_launcher::rootfs::{
-    construct_and_pivot_rootfs_with_options, create_unique_sandbox_root, purge_fds_except,
-    purge_setup_fds, validate_sandbox_root,
+    construct_and_pivot_rootfs_for_mode, create_unique_sandbox_root, purge_fds_except,
+    purge_setup_fds, validate_and_pin_worker_bundle, validate_sandbox_root, RootfsTarget,
 };
 use aurora_worker_launcher::seccomp::{assert_single_threaded, install_stage1_filter};
 use aurora_worker_launcher::sync::{
@@ -50,6 +50,34 @@ use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 use std::process;
 
+const FD_WORKER_IPC: RawFd = 0;
+const FD_WORKER_STDERR: RawFd = 2;
+const FD_PRODUCTION_SYNC: RawFd = 3;
+const FD_PRODUCTION_CGROUP_GATE: RawFd = 4;
+const FD_PRODUCTION_BOOT_ACK: RawFd = 5;
+const RESERVED_PDEATH_FDS: std::ops::RangeInclusive<RawFd> = 6..=9;
+const RESERVED_ARCHITECTURAL_FDS: std::ops::RangeInclusive<RawFd> = 0..=9;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedMode {
+    Production,
+    LauncherProbe,
+}
+
+enum LaunchMode {
+    Production {
+        app_dir: PathBuf,
+    },
+    LauncherProbe {
+        probe_exe: PathBuf,
+        probe_args: Vec<String>,
+        app_dir: Option<PathBuf>,
+        force_mount_fallback: bool,
+        simulate_exec_failure: bool,
+        pdeath_hook: Option<PdeathTestHook>,
+    },
+}
+
 struct LauncherConfig {
     strict_mode: bool,
     cgroup_gate_fd: Option<RawFd>,
@@ -57,12 +85,33 @@ struct LauncherConfig {
     sync_fd: Option<RawFd>,
     boot_ack_fd: Option<RawFd>,
     sandbox_root: Option<PathBuf>,
-    app_dir: Option<PathBuf>,
-    probe_exe: Option<PathBuf>,
-    probe_args: Vec<String>,
-    force_mount_fallback: bool,
-    simulate_exec_failure: bool,
-    pdeath_hook: Option<PdeathTestHook>,
+    mode: LaunchMode,
+}
+
+fn max_usable_fd_limit() -> u64 {
+    let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 && rlim.rlim_cur > 0 {
+        if rlim.rlim_cur == libc::RLIM_INFINITY {
+            return RawFd::MAX as u64;
+        }
+        return (rlim.rlim_cur as u64).min(RawFd::MAX as u64);
+    }
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    if open_max > 0 {
+        (open_max as u64).min(RawFd::MAX as u64)
+    } else {
+        1024
+    }
+}
+
+fn set_unique_arg<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), LauncherError> {
+    if slot.is_some() {
+        return Err(LauncherError::InvalidArgs(format!(
+            "Duplicate singleton argument '{flag}' specified"
+        )));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 fn parse_fd_arg(flag: &str, val: Option<String>) -> Result<RawFd, LauncherError> {
@@ -75,12 +124,26 @@ fn parse_fd_arg(flag: &str, val: Option<String>) -> Result<RawFd, LauncherError>
             "Negative file descriptor {fd} for {flag}"
         )));
     }
+    let limit = max_usable_fd_limit();
+    if (fd as u64) >= limit {
+        return Err(LauncherError::InvalidArgs(format!(
+            "File descriptor {fd} for {flag} is outside usable descriptor range 0..{limit}"
+        )));
+    }
     Ok(fd)
 }
 
 fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
-    let mut args = env::args().skip(1);
+    parse_cli_args_from(env::args().skip(1))
+}
+
+fn parse_cli_args_from<I>(iter: I) -> Result<LauncherConfig, LauncherError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = iter.into_iter();
     let mut strict_mode = true;
+    let mut requested_mode: Option<RequestedMode> = None;
     let mut cgroup_gate_fd = None;
     let mut gate_ready_fd = None;
     let mut sync_fd = None;
@@ -99,29 +162,48 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
         match arg.as_str() {
             "--permissive" => strict_mode = false,
             "--strict" => strict_mode = true,
+            "--mode" => {
+                let val = args.next().ok_or_else(|| {
+                    LauncherError::InvalidArgs("Missing value for --mode".to_string())
+                })?;
+                let parsed_mode = match val.as_str() {
+                    "production" => RequestedMode::Production,
+                    "launcher-probe" => RequestedMode::LauncherProbe,
+                    other => {
+                        return Err(LauncherError::InvalidArgs(format!(
+                            "Unsupported --mode '{other}' (expected 'production' or 'launcher-probe')"
+                        )));
+                    }
+                };
+                set_unique_arg(&mut requested_mode, parsed_mode, "--mode")?;
+            }
             "--cgroup-gate-fd" => {
-                cgroup_gate_fd = Some(parse_fd_arg("--cgroup-gate-fd", args.next())?);
+                let fd = parse_fd_arg("--cgroup-gate-fd", args.next())?;
+                set_unique_arg(&mut cgroup_gate_fd, fd, "--cgroup-gate-fd")?;
             }
             "--gate-ready-fd" => {
-                gate_ready_fd = Some(parse_fd_arg("--gate-ready-fd", args.next())?);
+                let fd = parse_fd_arg("--gate-ready-fd", args.next())?;
+                set_unique_arg(&mut gate_ready_fd, fd, "--gate-ready-fd")?;
             }
             "--sync-fd" => {
-                sync_fd = Some(parse_fd_arg("--sync-fd", args.next())?);
+                let fd = parse_fd_arg("--sync-fd", args.next())?;
+                set_unique_arg(&mut sync_fd, fd, "--sync-fd")?;
             }
             "--boot-ack-fd" => {
-                boot_ack_fd = Some(parse_fd_arg("--boot-ack-fd", args.next())?);
+                let fd = parse_fd_arg("--boot-ack-fd", args.next())?;
+                set_unique_arg(&mut boot_ack_fd, fd, "--boot-ack-fd")?;
             }
             "--sandbox-root" => {
                 let p = args.next().ok_or_else(|| {
                     LauncherError::InvalidArgs("Missing path for --sandbox-root".to_string())
                 })?;
-                sandbox_root = Some(PathBuf::from(p));
+                set_unique_arg(&mut sandbox_root, PathBuf::from(p), "--sandbox-root")?;
             }
             "--app-dir" => {
                 let p = args.next().ok_or_else(|| {
                     LauncherError::InvalidArgs("Missing path for --app-dir".to_string())
                 })?;
-                app_dir = Some(PathBuf::from(p));
+                set_unique_arg(&mut app_dir, PathBuf::from(p), "--app-dir")?;
             }
             "--test-probe-exe" => {
                 let p = args.next().ok_or_else(|| {
@@ -135,7 +217,7 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
                         pb.display()
                     )));
                 }
-                probe_exe = Some(pb);
+                set_unique_arg(&mut probe_exe, pb, "--test-probe-exe")?;
             }
             "--test-force-mount-fallback" => {
                 force_mount_fallback = true;
@@ -147,13 +229,16 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
                 let s = args.next().ok_or_else(|| {
                     LauncherError::InvalidArgs("Missing stage for --test-pdeath-pause".to_string())
                 })?;
-                pdeath_pause = Some(PdeathPausePoint::parse(&s)?);
+                let parsed = PdeathPausePoint::parse(&s)?;
+                set_unique_arg(&mut pdeath_pause, parsed, "--test-pdeath-pause")?;
             }
             "--test-pdeath-ack-fd" => {
-                pdeath_ack_fd = Some(parse_fd_arg("--test-pdeath-ack-fd", args.next())?);
+                let fd = parse_fd_arg("--test-pdeath-ack-fd", args.next())?;
+                set_unique_arg(&mut pdeath_ack_fd, fd, "--test-pdeath-ack-fd")?;
             }
             "--test-pdeath-go-fd" => {
-                pdeath_go_fd = Some(parse_fd_arg("--test-pdeath-go-fd", args.next())?);
+                let fd = parse_fd_arg("--test-pdeath-go-fd", args.next())?;
+                set_unique_arg(&mut pdeath_go_fd, fd, "--test-pdeath-go-fd")?;
             }
             "--test-probe-args" => {
                 if probe_exe.is_none() {
@@ -174,13 +259,13 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
         }
     }
 
-    if (force_mount_fallback
+    let has_test_only_flags = force_mount_fallback
         || simulate_exec_failure
         || pdeath_pause.is_some()
         || pdeath_ack_fd.is_some()
-        || pdeath_go_fd.is_some())
-        && probe_exe.is_none()
-    {
+        || pdeath_go_fd.is_some();
+
+    if has_test_only_flags && probe_exe.is_none() {
         return Err(LauncherError::InvalidArgs(
             "Test-only flags require --test-probe-exe".to_string(),
         ));
@@ -200,28 +285,140 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
 
     // In strict mode, if no gate FD was explicitly passed, default to FD 4 (supervisor convention)
     if strict_mode && cgroup_gate_fd.is_none() {
-        cgroup_gate_fd = Some(4);
+        cgroup_gate_fd = Some(FD_PRODUCTION_CGROUP_GATE);
     }
 
-    for (name, opt_fd) in [("--sync-fd", sync_fd), ("--boot-ack-fd", boot_ack_fd)] {
-        if let Some(fd) = opt_fd {
-            if fd < 3 || (6..=9).contains(&fd) {
-                return Err(LauncherError::InvalidArgs(format!(
-                    "{name} ({fd}) must be >= 3 and must not overlap reserved pdeath FDs 6..=9"
-                )));
-            }
-            if Some(fd) == cgroup_gate_fd {
-                return Err(LauncherError::InvalidArgs(format!(
-                    "{name} ({fd}) must not overlap --cgroup-gate-fd"
-                )));
+    let resolved_req_mode = match requested_mode {
+        Some(m) => m,
+        None => {
+            if probe_exe.is_some() {
+                RequestedMode::LauncherProbe
+            } else {
+                return Err(LauncherError::InvalidArgs(
+                    "Missing explicit --mode ('production' with --app-dir, or 'launcher-probe' with --test-probe-exe)"
+                        .to_string(),
+                ));
             }
         }
-    }
-    if sync_fd.is_some() && sync_fd == boot_ack_fd {
-        return Err(LauncherError::InvalidArgs(
-            "--sync-fd and --boot-ack-fd must be distinct descriptors".to_string(),
-        ));
-    }
+    };
+
+    let effective_mode = match resolved_req_mode {
+        RequestedMode::Production => {
+            if probe_exe.is_some() || !probe_args.is_empty() || has_test_only_flags {
+                return Err(LauncherError::InvalidArgs(
+                    "Production mode forbids --test-probe-* and test-only flags".to_string(),
+                ));
+            }
+            match sync_fd {
+                Some(FD_PRODUCTION_SYNC) => {}
+                Some(other) => {
+                    return Err(LauncherError::InvalidArgs(format!(
+                        "--mode production requires fixed --sync-fd {FD_PRODUCTION_SYNC}, got {other}"
+                    )));
+                }
+                None => {
+                    return Err(LauncherError::InvalidArgs(format!(
+                        "--mode production requires --sync-fd {FD_PRODUCTION_SYNC}"
+                    )));
+                }
+            }
+            match boot_ack_fd {
+                Some(FD_PRODUCTION_BOOT_ACK) => {}
+                Some(other) => {
+                    return Err(LauncherError::InvalidArgs(format!(
+                        "--mode production requires fixed --boot-ack-fd {FD_PRODUCTION_BOOT_ACK}, got {other}"
+                    )));
+                }
+                None => {
+                    return Err(LauncherError::InvalidArgs(format!(
+                        "--mode production requires --boot-ack-fd {FD_PRODUCTION_BOOT_ACK}"
+                    )));
+                }
+            }
+            if let Some(fd) = cgroup_gate_fd {
+                if fd != FD_PRODUCTION_CGROUP_GATE {
+                    return Err(LauncherError::InvalidArgs(format!(
+                        "--mode production requires fixed --cgroup-gate-fd {FD_PRODUCTION_CGROUP_GATE} (reserved even in --permissive), got {fd}"
+                    )));
+                }
+            }
+            if let Some(fd) = gate_ready_fd {
+                if RESERVED_ARCHITECTURAL_FDS.contains(&fd) {
+                    return Err(LauncherError::InvalidArgs(format!(
+                        "--mode production --gate-ready-fd ({fd}) must not occupy reserved descriptors 0..=9"
+                    )));
+                }
+            }
+            let Some(dir) = app_dir else {
+                return Err(LauncherError::InvalidArgs(
+                    "--mode production requires --app-dir".to_string(),
+                ));
+            };
+            LaunchMode::Production { app_dir: dir }
+        }
+        RequestedMode::LauncherProbe => {
+            let Some(p_exe) = probe_exe else {
+                return Err(LauncherError::InvalidArgs(
+                    "--mode launcher-probe requires --test-probe-exe".to_string(),
+                ));
+            };
+            for (name, opt_fd) in [
+                ("--sync-fd", sync_fd),
+                ("--boot-ack-fd", boot_ack_fd),
+                ("--test-pdeath-ack-fd", pdeath_ack_fd),
+                ("--test-pdeath-go-fd", pdeath_go_fd),
+            ] {
+                if let Some(fd) = opt_fd {
+                    if fd < 3 || RESERVED_PDEATH_FDS.contains(&fd) {
+                        return Err(LauncherError::InvalidArgs(format!(
+                            "{name} ({fd}) must be >= 3 and must not overlap reserved pdeath FDs 6..=9"
+                        )));
+                    }
+                }
+            }
+            for (name, opt_fd) in [
+                ("--gate-ready-fd", gate_ready_fd),
+                ("--cgroup-gate-fd", cgroup_gate_fd),
+            ] {
+                if let Some(fd) = opt_fd {
+                    if fd < 3 {
+                        return Err(LauncherError::InvalidArgs(format!(
+                            "{name} ({fd}) must be >= 3"
+                        )));
+                    }
+                }
+            }
+            let live_fds = [
+                ("--sync-fd", sync_fd),
+                ("--boot-ack-fd", boot_ack_fd),
+                ("--cgroup-gate-fd", cgroup_gate_fd),
+                ("--gate-ready-fd", gate_ready_fd),
+                ("--test-pdeath-ack-fd", pdeath_ack_fd),
+                ("--test-pdeath-go-fd", pdeath_go_fd),
+            ];
+            for (i, (name_a, opt_a)) in live_fds.iter().enumerate() {
+                if let Some(fd_a) = opt_a {
+                    for (name_b, opt_b) in &live_fds[i + 1..] {
+                        if let Some(fd_b) = opt_b {
+                            if fd_a == fd_b {
+                                return Err(LauncherError::InvalidArgs(format!(
+                                    "{name_a} ({fd_a}) must not overlap {name_b}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            LaunchMode::LauncherProbe {
+                probe_exe: p_exe,
+                probe_args,
+                app_dir,
+                force_mount_fallback,
+                simulate_exec_failure,
+                pdeath_hook,
+            }
+        }
+    };
 
     Ok(LauncherConfig {
         strict_mode,
@@ -230,13 +427,40 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
         sync_fd,
         boot_ack_fd,
         sandbox_root,
-        app_dir,
-        probe_exe,
-        probe_args,
-        force_mount_fallback,
-        simulate_exec_failure,
-        pdeath_hook,
+        mode: effective_mode,
     })
+}
+
+fn build_exec_spec(mode: &LaunchMode) -> (&'static str, Vec<&str>) {
+    match mode {
+        LaunchMode::Production { .. } => (
+            "/usr/bin/python3",
+            vec![
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
+                "/app/worker/bootstrap.py",
+            ],
+        ),
+        LaunchMode::LauncherProbe {
+            probe_args,
+            simulate_exec_failure,
+            ..
+        } => {
+            let exec_path = if *simulate_exec_failure {
+                "/probe_bin/nonexistent_probe_target"
+            } else {
+                "/probe_bin/probe_target"
+            };
+            let mut argv = Vec::with_capacity(1 + probe_args.len());
+            argv.push(exec_path);
+            for arg in probe_args {
+                argv.push(arg.as_str());
+            }
+            (exec_path, argv)
+        }
+    }
 }
 
 /// Redirects an explicit target FD (`1` for stdout or `2` for parent stderr close) to `/dev/null`.
@@ -332,6 +556,40 @@ fn handle_launcher_handshake_result(
     }
 }
 
+fn require_open_fd(fd: RawFd, label: &str) -> Result<(), LauncherError> {
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::InvalidArgs(format!(
+            "Required production descriptor {label} (FD {fd}) is not valid/open (errno {errno})"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates before any namespace, gate, or fork work that all externally supplied
+/// production descriptors (`0`, `2`, `3`, active `4`, `5`, and optional `>= 10` gate-ready FD)
+/// are valid open file descriptors in the launcher process.
+fn validate_production_descriptors_open(config: &LauncherConfig) -> Result<(), LauncherError> {
+    if !matches!(config.mode, LaunchMode::Production { .. }) {
+        return Ok(());
+    }
+    require_open_fd(FD_WORKER_IPC, "worker IPC")?;
+    require_open_fd(FD_WORKER_STDERR, "worker stderr")?;
+    if let Some(fd) = config.sync_fd {
+        require_open_fd(fd, "--sync-fd")?;
+    }
+    if let Some(fd) = config.cgroup_gate_fd {
+        require_open_fd(fd, "--cgroup-gate-fd")?;
+    }
+    if let Some(fd) = config.boot_ack_fd {
+        require_open_fd(fd, "--boot-ack-fd")?;
+    }
+    if let Some(fd) = config.gate_ready_fd {
+        require_open_fd(fd, "--gate-ready-fd")?;
+    }
+    Ok(())
+}
+
 fn main() {
     let config = match parse_cli_args() {
         Ok(cfg) => cfg,
@@ -340,6 +598,11 @@ fn main() {
             process::exit(e.exit_code());
         }
     };
+
+    if let Err(e) = validate_production_descriptors_open(&config) {
+        eprintln!("aurora-worker-launcher: {e}");
+        process::exit(e.exit_code());
+    }
 
     // 1. Launcher-to-supervisor PDEATHSIG with PPID capture before & after to close the install race
     let expected_supervisor_ppid = unsafe { libc::getppid() };
@@ -383,17 +646,24 @@ fn main() {
         }
     }
 
-    // 4. Redirect stdout (FD 1) to /dev/null unless running in controlled Phase 1 test-probe mode
-    if config.probe_exe.is_none() {
+    // 4. Redirect stdout (FD 1) to /dev/null in production mode (preserved only in LauncherProbe mode)
+    if matches!(config.mode, LaunchMode::Production { .. }) {
         if let Err(e) = redirect_fd_to_dev_null(1) {
             eprintln!("aurora-worker-launcher: stdout redirect failed: {e}");
             process::exit(e.exit_code());
         }
     }
 
-    // 5. Capture host UID/GID prior to unsharing user namespace
+    // 5. Capture host UID/GID and validate/pin production worker bundle prior to unshare_user_ns()
+    //    so true host UIDs (0 and host_uid) are visible and directory/file descriptors are pinned.
     let host_uid = unsafe { libc::getuid() };
     let host_gid = unsafe { libc::getgid() };
+    let mut pre_validated_bundle = match &config.mode {
+        LaunchMode::Production { app_dir } => {
+            Some(validate_and_pin_worker_bundle(app_dir, host_uid))
+        }
+        LaunchMode::LauncherProbe { .. } => None,
+    };
 
     if let Err(e) = unshare_user_ns() {
         eprintln!("aurora-worker-launcher: userns unshare failed: {e}");
@@ -455,6 +725,7 @@ fn main() {
 
     if child_pid > 0 {
         // --- LAUNCHER PARENT PROCESS ---
+        drop(pre_validated_bundle.take());
         PdeathLauncher::close_child_ends();
 
         // Close worker-side IPC stream (FD 0), inherited stderr write-end (FD 2 -> /dev/null),
@@ -469,18 +740,20 @@ fn main() {
         }
         close_fd_opt(config.boot_ack_fd);
 
+        let pdeath_hook_ref = match &config.mode {
+            LaunchMode::LauncherProbe { pdeath_hook, .. } => pdeath_hook.as_ref(),
+            LaunchMode::Production { .. } => None,
+        };
+
         // Release child-only hook descriptors in launcher if hook belongs to child
-        let launcher_hook = config
-            .pdeath_hook
-            .as_ref()
-            .and_then(|h| match h.pause_point {
-                PdeathPausePoint::LauncherBeforeEarlyContinue
-                | PdeathPausePoint::LauncherBeforeFinalContinue => Some(h),
-                _ => {
-                    h.close_fds();
-                    None
-                }
-            });
+        let launcher_hook = pdeath_hook_ref.and_then(|h| match h.pause_point {
+            PdeathPausePoint::LauncherBeforeEarlyContinue
+            | PdeathPausePoint::LauncherBeforeFinalContinue => Some(h),
+            _ => {
+                h.close_fds();
+                None
+            }
+        });
 
         let sfd = signal_ctx.raw_fd();
         let mut sync_fd_closed = false;
@@ -542,18 +815,20 @@ fn main() {
         // Pre-barrier phase: NEVER write to FD 3 before TOKEN_EARLY_CONTINUE releases us.
         PdeathChild::close_launcher_ends();
 
-        let child_hook = config
-            .pdeath_hook
-            .as_ref()
-            .and_then(|h| match h.pause_point {
-                PdeathPausePoint::BeforeFirstPdeathsig
-                | PdeathPausePoint::AfterFirstPdeathsig
-                | PdeathPausePoint::BeforeEarlyContinue => Some(h),
-                _ => {
-                    h.close_fds();
-                    None
-                }
-            });
+        let pdeath_hook_ref = match &config.mode {
+            LaunchMode::LauncherProbe { pdeath_hook, .. } => pdeath_hook.as_ref(),
+            LaunchMode::Production { .. } => None,
+        };
+
+        let child_hook = pdeath_hook_ref.and_then(|h| match h.pause_point {
+            PdeathPausePoint::BeforeFirstPdeathsig
+            | PdeathPausePoint::AfterFirstPdeathsig
+            | PdeathPausePoint::BeforeEarlyContinue => Some(h),
+            _ => {
+                h.close_fds();
+                None
+            }
+        });
 
         if let Some(h) = child_hook {
             if let Err(e) = h.trigger(PdeathPausePoint::BeforeFirstPdeathsig) {
@@ -615,12 +890,55 @@ fn main() {
             );
         }
 
-        if let Err(e) = construct_and_pivot_rootfs_with_options(
+        let rootfs_target = match &config.mode {
+            LaunchMode::Production { app_dir } => {
+                let pinned_res = pre_validated_bundle.take().ok_or_else(|| {
+                    LauncherError::RootfsAssembly(
+                        "Missing pre-validated bundle state in production mode".to_string(),
+                    )
+                });
+                let pinned_bundle = match pinned_res {
+                    Ok(Ok(bundle)) => bundle,
+                    Ok(Err(e)) | Err(e) => {
+                        fail_child_sync(
+                            config.sync_fd,
+                            e.exit_code(),
+                            FAILURE_STAGE_PRE_READINESS,
+                            error_os_errno(&e),
+                            &format!("application bundle validation failed: {e}"),
+                        );
+                    }
+                };
+                RootfsTarget::Production {
+                    app_dir,
+                    pinned_bundle: Box::new(pinned_bundle),
+                }
+            }
+            LaunchMode::LauncherProbe {
+                app_dir,
+                probe_exe,
+                force_mount_fallback,
+                ..
+            } => RootfsTarget::LauncherProbe {
+                app_dir: app_dir.as_deref(),
+                probe_exe,
+                force_mount_fallback: *force_mount_fallback,
+            },
+        };
+
+        let mut preserve_fds = Vec::with_capacity(2);
+        if let Some(fd) = config.sync_fd {
+            preserve_fds.push(fd);
+        }
+        if let Some(fd) = config.boot_ack_fd {
+            preserve_fds.push(fd);
+        }
+
+        if let Err(e) = construct_and_pivot_rootfs_for_mode(
             config.strict_mode,
             &sandbox_host_dir,
-            config.app_dir.as_deref(),
-            config.probe_exe.as_deref(),
-            config.force_mount_fallback,
+            rootfs_target,
+            &preserve_fds,
         ) {
             fail_child_sync(
                 config.sync_fd,
@@ -662,20 +980,21 @@ fn main() {
         }
 
         // Selectively prune FDs >= 3, preserving only explicit --sync-fd and --boot-ack-fd
-        if config.sync_fd.is_some() || config.boot_ack_fd.is_some() {
-            let mut preserve = [0 as RawFd; 2];
-            let mut count = 0;
-            if let Some(fd) = config.sync_fd {
-                preserve[count] = fd;
-                count += 1;
-            }
+        if !preserve_fds.is_empty() {
             if let Some(fd) = config.boot_ack_fd {
                 // Ensure boot_ack_fd remains open across execve (clear FD_CLOEXEC)
-                let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
-                preserve[count] = fd;
-                count += 1;
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
+                    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    fail_child_sync(
+                        config.sync_fd,
+                        ERR_EXEC_FAILED,
+                        FAILURE_STAGE_PRE_READINESS,
+                        errno,
+                        &format!("fcntl(boot_ack_fd, F_SETFD, 0) failed: errno {errno}"),
+                    );
+                }
             }
-            purge_fds_except(3, &preserve[..count]);
+            purge_fds_except(3, &preserve_fds);
         } else {
             purge_setup_fds(3);
         }
@@ -711,7 +1030,8 @@ fn main() {
             );
         }
 
-        let landlock_spec = match apply_landlock(config.probe_exe.is_some()) {
+        let allow_probe_target = matches!(config.mode, LaunchMode::LauncherProbe { .. });
+        let landlock_spec = match apply_landlock(allow_probe_target) {
             Ok(spec) => spec,
             Err(e) => {
                 fail_child_sync(
@@ -759,27 +1079,11 @@ fn main() {
             }
         }
 
-        let exec_path = if config.simulate_exec_failure {
-            "/probe_bin/nonexistent_probe_target"
-        } else if config.probe_exe.is_some() {
-            "/probe_bin/probe_target"
-        } else {
-            "/usr/bin/python3"
-        };
+        let (exec_path, exec_arg_strs) = build_exec_spec(&config.mode);
 
-        let mut exec_args = Vec::new();
-        let Ok(exec_c) = CString::new(exec_path) else {
-            fail_child_sync(
-                config.sync_fd,
-                ERR_EXEC_FAILED,
-                FAILURE_STAGE_EXEC_HANDOFF,
-                libc::EINVAL,
-                "invalid exec path",
-            );
-        };
-        exec_args.push(exec_c.clone());
-        for arg in &config.probe_args {
-            match CString::new(arg.as_str()) {
+        let mut exec_args = Vec::with_capacity(exec_arg_strs.len());
+        for arg in exec_arg_strs {
+            match CString::new(arg) {
                 Ok(c) => exec_args.push(c),
                 Err(_) => {
                     fail_child_sync(
@@ -787,11 +1091,12 @@ fn main() {
                         ERR_EXEC_FAILED,
                         FAILURE_STAGE_EXEC_HANDOFF,
                         libc::EINVAL,
-                        "arg contains interior NUL",
+                        "exec argument contains interior NUL",
                     );
                 }
             }
         }
+        let exec_c = exec_args[0].clone();
 
         let mut exec_argv: Vec<*const libc::c_char> =
             exec_args.iter().map(|s| s.as_ptr()).collect();
@@ -818,5 +1123,514 @@ fn main() {
             errno,
             &format!("execve failed for {exec_path}: errno {errno}"),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn test_production_mode_requires_explicit_mode_and_app_dir_and_exact_python_argv() {
+        // Missing --mode and --test-probe-exe must fail closed (no silent fallback)
+        assert!(parse_cli_args_from(s(&[
+            "--permissive",
+            "--app-dir",
+            "/tmp/app",
+            "--sync-fd",
+            "3",
+            "--boot-ack-fd",
+            "5",
+        ]))
+        .is_err());
+
+        // --mode production without --app-dir must fail closed
+        assert!(parse_cli_args_from(s(&[
+            "--mode",
+            "production",
+            "--sync-fd",
+            "3",
+            "--boot-ack-fd",
+            "5",
+        ]))
+        .is_err());
+
+        // --mode production with --test-probe-exe must fail closed
+        assert!(parse_cli_args_from(s(&[
+            "--mode",
+            "production",
+            "--app-dir",
+            "/tmp/app",
+            "--sync-fd",
+            "3",
+            "--boot-ack-fd",
+            "5",
+            "--test-probe-exe",
+            "/tmp/aurora-dummy-probe",
+        ]))
+        .is_err());
+
+        // Valid --mode production supplying mandatory descriptors produces exact isolated python3 argv
+        let cfg = parse_cli_args_from(s(&[
+            "--permissive",
+            "--mode",
+            "production",
+            "--app-dir",
+            "/usr/lib/aurora-ai",
+            "--sync-fd",
+            "3",
+            "--boot-ack-fd",
+            "5",
+        ]))
+        .unwrap();
+        assert!(matches!(cfg.mode, LaunchMode::Production { .. }));
+        assert_eq!(cfg.sync_fd, Some(3));
+        assert_eq!(cfg.boot_ack_fd, Some(5));
+        let (exec_path, argv) = build_exec_spec(&cfg.mode);
+        assert_eq!(exec_path, "/usr/bin/python3");
+        assert_eq!(
+            argv,
+            vec![
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-B",
+                "/app/worker/bootstrap.py"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_production_mode_rejects_missing_or_conflicting_descriptors() {
+        // 1. Missing FD 3 (--sync-fd)
+        let err_no_sync = parse_cli_args_from(s(&[
+            "--permissive",
+            "--mode",
+            "production",
+            "--app-dir",
+            "/usr/lib/aurora-ai",
+            "--boot-ack-fd",
+            "5",
+        ]))
+        .err()
+        .expect("missing --sync-fd must fail");
+        assert!(err_no_sync.to_string().contains("--sync-fd"));
+
+        // 2. Missing FD 5 (--boot-ack-fd)
+        let err_no_ack = parse_cli_args_from(s(&[
+            "--permissive",
+            "--mode",
+            "production",
+            "--app-dir",
+            "/usr/lib/aurora-ai",
+            "--sync-fd",
+            "3",
+        ]))
+        .err()
+        .expect("missing --boot-ack-fd must fail");
+        assert!(err_no_ack.to_string().contains("--boot-ack-fd"));
+
+        // 3. Missing both --sync-fd and --boot-ack-fd
+        assert!(parse_cli_args_from(s(&[
+            "--permissive",
+            "--mode",
+            "production",
+            "--app-dir",
+            "/usr/lib/aurora-ai",
+        ]))
+        .is_err());
+
+        // 4. Reject non-3 --sync-fd and non-5 --boot-ack-fd (including 10, 11, 4 in permissive, 6..=9, swapped)
+        for bad_sync in ["0", "1", "2", "4", "5", "6", "7", "8", "9", "10", "11"] {
+            assert!(
+                parse_cli_args_from(s(&[
+                    "--permissive",
+                    "--mode",
+                    "production",
+                    "--app-dir",
+                    "/usr/lib/aurora-ai",
+                    "--sync-fd",
+                    bad_sync,
+                    "--boot-ack-fd",
+                    "5",
+                ]))
+                .is_err(),
+                "--sync-fd {bad_sync} must be rejected in production"
+            );
+        }
+        for bad_ack in ["0", "1", "2", "3", "4", "6", "7", "8", "9", "10", "11"] {
+            assert!(
+                parse_cli_args_from(s(&[
+                    "--permissive",
+                    "--mode",
+                    "production",
+                    "--app-dir",
+                    "/usr/lib/aurora-ai",
+                    "--sync-fd",
+                    "3",
+                    "--boot-ack-fd",
+                    bad_ack,
+                ]))
+                .is_err(),
+                "--boot-ack-fd {bad_ack} must be rejected in production"
+            );
+        }
+        // Swapped 5 / 3 must fail
+        assert!(parse_cli_args_from(s(&[
+            "--permissive",
+            "--mode",
+            "production",
+            "--app-dir",
+            "/usr/lib/aurora-ai",
+            "--sync-fd",
+            "5",
+            "--boot-ack-fd",
+            "3",
+        ]))
+        .is_err());
+
+        // 5. FD 4 reserved for cgroup gate even in permissive; non-4 --cgroup-gate-fd rejected;
+        //    --gate-ready-fd rejected across entire 0..=9 reserved range
+        let cfg_strict = parse_cli_args_from(s(&[
+            "--mode",
+            "production",
+            "--app-dir",
+            "/usr/lib/aurora-ai",
+            "--sync-fd",
+            "3",
+            "--boot-ack-fd",
+            "5",
+        ]))
+        .unwrap();
+        assert_eq!(cfg_strict.cgroup_gate_fd, Some(4));
+
+        for bad_gate in ["0", "1", "2", "3", "5", "6", "9", "10"] {
+            assert!(parse_cli_args_from(s(&[
+                "--mode",
+                "production",
+                "--app-dir",
+                "/usr/lib/aurora-ai",
+                "--sync-fd",
+                "3",
+                "--cgroup-gate-fd",
+                bad_gate,
+                "--boot-ack-fd",
+                "5",
+            ]))
+            .is_err());
+            assert!(parse_cli_args_from(s(&[
+                "--permissive",
+                "--mode",
+                "production",
+                "--app-dir",
+                "/usr/lib/aurora-ai",
+                "--sync-fd",
+                "3",
+                "--cgroup-gate-fd",
+                bad_gate,
+                "--boot-ack-fd",
+                "5",
+            ]))
+            .is_err());
+        }
+        for bad_ready in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+            assert!(
+                parse_cli_args_from(s(&[
+                    "--permissive",
+                    "--mode",
+                    "production",
+                    "--app-dir",
+                    "/usr/lib/aurora-ai",
+                    "--sync-fd",
+                    "3",
+                    "--boot-ack-fd",
+                    "5",
+                    "--gate-ready-fd",
+                    bad_ready,
+                ]))
+                .is_err(),
+                "--gate-ready-fd {bad_ready} must be rejected in production"
+            );
+        }
+        let cfg_ready_ok = parse_cli_args_from(s(&[
+            "--permissive",
+            "--mode",
+            "production",
+            "--app-dir",
+            "/usr/lib/aurora-ai",
+            "--sync-fd",
+            "3",
+            "--boot-ack-fd",
+            "5",
+            "--gate-ready-fd",
+            "10",
+        ]))
+        .unwrap();
+        assert_eq!(cfg_ready_ok.gate_ready_fd, Some(10));
+        assert_eq!(cfg_ready_ok.cgroup_gate_fd, None);
+
+        // 6. Negative & out-of-range FDs rejected
+        let too_high = max_usable_fd_limit().to_string();
+        for out_of_range in ["-1", &too_high] {
+            assert!(parse_cli_args_from(s(&[
+                "--permissive",
+                "--mode",
+                "production",
+                "--app-dir",
+                "/usr/lib/aurora-ai",
+                "--sync-fd",
+                "3",
+                "--boot-ack-fd",
+                "5",
+                "--gate-ready-fd",
+                out_of_range,
+            ]))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn test_duplicate_singleton_arguments_rejected_identical_and_conflicting() {
+        let base_prod = [
+            "--permissive",
+            "--mode",
+            "production",
+            "--app-dir",
+            "/usr/lib/aurora-ai",
+            "--sync-fd",
+            "3",
+            "--boot-ack-fd",
+            "5",
+        ];
+
+        let dup_prod_cases: [(&str, &[&str]); 12] = [
+            ("--sync-fd", &["--sync-fd", "3"]),
+            ("--sync-fd", &["--sync-fd", "10"]),
+            ("--boot-ack-fd", &["--boot-ack-fd", "5"]),
+            ("--boot-ack-fd", &["--boot-ack-fd", "11"]),
+            (
+                "--cgroup-gate-fd",
+                &["--cgroup-gate-fd", "4", "--cgroup-gate-fd", "4"],
+            ),
+            (
+                "--cgroup-gate-fd",
+                &["--cgroup-gate-fd", "4", "--cgroup-gate-fd", "10"],
+            ),
+            (
+                "--gate-ready-fd",
+                &["--gate-ready-fd", "10", "--gate-ready-fd", "10"],
+            ),
+            (
+                "--gate-ready-fd",
+                &["--gate-ready-fd", "10", "--gate-ready-fd", "11"],
+            ),
+            ("--app-dir", &["--app-dir", "/usr/lib/aurora-ai"]),
+            ("--app-dir", &["--app-dir", "/tmp/other"]),
+            (
+                "--sandbox-root",
+                &["--sandbox-root", "/tmp/sb1", "--sandbox-root", "/tmp/sb1"],
+            ),
+            (
+                "--sandbox-root",
+                &["--sandbox-root", "/tmp/sb1", "--sandbox-root", "/tmp/sb2"],
+            ),
+        ];
+        for (expected_flag, extra) in dup_prod_cases {
+            let mut argv: Vec<&str> = base_prod.to_vec();
+            argv.extend_from_slice(extra);
+            let err = parse_cli_args_from(s(&argv))
+                .err()
+                .unwrap_or_else(|| panic!("duplicate {expected_flag} must fail"));
+            assert!(
+                err.to_string().contains(expected_flag),
+                "expected '{expected_flag}' in error '{err}'"
+            );
+        }
+
+        // Duplicate --mode (identical and conflicting)
+        for mode2 in ["production", "launcher-probe"] {
+            let mut argv = base_prod.to_vec();
+            argv.extend_from_slice(&["--mode", mode2]);
+            let err = parse_cli_args_from(s(&argv))
+                .err()
+                .expect("duplicate --mode must fail");
+            assert!(err.to_string().contains("--mode"), "got: {err}");
+        }
+
+        // Duplicate test-only pdeath & probe flags in LauncherProbe mode
+        let base_probe = [
+            "--permissive",
+            "--mode",
+            "launcher-probe",
+            "--test-probe-exe",
+            "/tmp/aurora-dummy-probe",
+            "--test-pdeath-pause",
+            "before-first-pdeathsig",
+            "--test-pdeath-ack-fd",
+            "12",
+            "--test-pdeath-go-fd",
+            "13",
+        ];
+        for (expected_flag, extra) in [
+            (
+                "--test-probe-exe",
+                &["--test-probe-exe", "/tmp/aurora-dummy-probe"][..],
+            ),
+            (
+                "--test-pdeath-pause",
+                &["--test-pdeath-pause", "before-first-pdeathsig"][..],
+            ),
+            (
+                "--test-pdeath-pause",
+                &["--test-pdeath-pause", "after-first-pdeathsig"][..],
+            ),
+            ("--test-pdeath-ack-fd", &["--test-pdeath-ack-fd", "12"][..]),
+            ("--test-pdeath-ack-fd", &["--test-pdeath-ack-fd", "14"][..]),
+            ("--test-pdeath-go-fd", &["--test-pdeath-go-fd", "13"][..]),
+            ("--test-pdeath-go-fd", &["--test-pdeath-go-fd", "15"][..]),
+        ] {
+            let mut argv = base_probe.to_vec();
+            argv.extend_from_slice(extra);
+            let err = parse_cli_args_from(s(&argv))
+                .err()
+                .unwrap_or_else(|| panic!("duplicate {expected_flag} must fail"));
+            assert!(err.to_string().contains(expected_flag), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn test_pdeath_and_probe_descriptor_range_and_collision_validation() {
+        // Test-only pdeath descriptors reject < 3, 6..=9, and collisions with live descriptors
+        for bad_fd in ["0", "1", "2", "6", "9", "3", "4", "5", "10", "13"] {
+            assert!(
+                parse_cli_args_from(s(&[
+                    "--strict",
+                    "--mode",
+                    "launcher-probe",
+                    "--test-probe-exe",
+                    "/tmp/aurora-dummy-probe",
+                    "--sync-fd",
+                    "3",
+                    "--boot-ack-fd",
+                    "5",
+                    "--gate-ready-fd",
+                    "10",
+                    "--test-pdeath-pause",
+                    "before-first-pdeathsig",
+                    "--test-pdeath-ack-fd",
+                    bad_fd,
+                    "--test-pdeath-go-fd",
+                    "13",
+                ]))
+                .is_err(),
+                "--test-pdeath-ack-fd {bad_fd} must fail"
+            );
+            assert!(
+                parse_cli_args_from(s(&[
+                    "--strict",
+                    "--mode",
+                    "launcher-probe",
+                    "--test-probe-exe",
+                    "/tmp/aurora-dummy-probe",
+                    "--sync-fd",
+                    "3",
+                    "--boot-ack-fd",
+                    "5",
+                    "--gate-ready-fd",
+                    "10",
+                    "--test-pdeath-pause",
+                    "before-first-pdeathsig",
+                    "--test-pdeath-ack-fd",
+                    "13",
+                    "--test-pdeath-go-fd",
+                    bad_fd,
+                ]))
+                .is_err(),
+                "--test-pdeath-go-fd {bad_fd} must fail"
+            );
+        }
+
+        // Valid LauncherProbe alternate descriptors (>= 10) pass validation
+        let cfg_alt = parse_cli_args_from(s(&[
+            "--permissive",
+            "--mode",
+            "launcher-probe",
+            "--test-probe-exe",
+            "/tmp/aurora-dummy-probe",
+            "--sync-fd",
+            "10",
+            "--boot-ack-fd",
+            "11",
+            "--test-pdeath-pause",
+            "before-first-pdeathsig",
+            "--test-pdeath-ack-fd",
+            "12",
+            "--test-pdeath-go-fd",
+            "13",
+        ]))
+        .unwrap();
+        assert_eq!(cfg_alt.sync_fd, Some(10));
+        assert_eq!(cfg_alt.boot_ack_fd, Some(11));
+
+        // validate_production_descriptors_open rejects closed FDs cleanly before launch
+        let mut pipe_fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let closed_fd = pipe_fds[0];
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(pipe_fds[1]);
+        }
+        let cfg_closed_gate = LauncherConfig {
+            strict_mode: false,
+            cgroup_gate_fd: None,
+            gate_ready_fd: Some(closed_fd),
+            sync_fd: Some(3),
+            boot_ack_fd: Some(5),
+            sandbox_root: None,
+            mode: LaunchMode::Production {
+                app_dir: PathBuf::from("/usr/lib/aurora-ai"),
+            },
+        };
+        assert!(validate_production_descriptors_open(&cfg_closed_gate).is_err());
+    }
+
+    #[test]
+    fn test_launcher_probe_mode_explicit_and_backward_compatible() {
+        let cfg_legacy = parse_cli_args_from(s(&[
+            "--test-probe-exe",
+            "/tmp/aurora-dummy-probe",
+            "--test-probe-args",
+            "phase3-harness",
+            "ready",
+        ]))
+        .unwrap();
+        assert!(matches!(cfg_legacy.mode, LaunchMode::LauncherProbe { .. }));
+        let (exec_path, argv) = build_exec_spec(&cfg_legacy.mode);
+        assert_eq!(exec_path, "/probe_bin/probe_target");
+        assert_eq!(
+            argv,
+            vec!["/probe_bin/probe_target", "phase3-harness", "ready"]
+        );
+
+        let cfg_explicit = parse_cli_args_from(s(&[
+            "--mode",
+            "launcher-probe",
+            "--test-probe-exe",
+            "/tmp/aurora-dummy-probe",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            cfg_explicit.mode,
+            LaunchMode::LauncherProbe { .. }
+        ));
+
+        // --mode launcher-probe without --test-probe-exe must fail closed
+        assert!(parse_cli_args_from(s(&["--mode", "launcher-probe"])).is_err());
+        // Unknown --mode must fail closed
+        assert!(parse_cli_args_from(s(&["--mode", "legacy"])).is_err());
     }
 }

@@ -46,8 +46,20 @@ pub const SANDBOX_FAILED_PREFIX_BYTES: usize = 12;
 /// Maximum UTF-8 diagnostic byte length inside `SANDBOX_FAILED` (`518 - 12 = 506`).
 pub const MAX_FAILURE_DIAG_BYTES: usize = MAX_SYNC_PAYLOAD_BYTES - SANDBOX_FAILED_PREFIX_BYTES;
 
-/// Positive bootstrap entry token sent on FD 5 (`boot_ack_write`).
+/// Phase 3 LauncherProbe positive bootstrap entry token sent on FD 5 (`boot_ack_write`).
 pub const BOOT_ACK_ENTERED: u8 = 0x02;
+
+/// Phase 4 production FD 5 token: Python bootstrap initialized (`mm->dumpable == 1`);
+/// supervisor may perform `/proc/<Pw>/exe` verification before releasing seal.
+pub const BOOT_PRE_SEAL_READY: u8 = 0x01;
+
+/// Phase 4 production FD 5 token: Supervisor verified executable identity;
+/// Python bootstrap may load `aurora_seal.so`, set `dumpable = 0`, and apply Stage 2.
+pub const BOOT_RELEASE_SEAL: u8 = 0x02;
+
+/// Phase 4 production FD 5 token: Python bootstrap completed `PR_SET_DUMPABLE(0)`,
+/// verified `PR_GET_DUMPABLE == 0`, installed Seccomp Stage 2, and registered `SIGTERM`.
+pub const BOOT_ACK_SEALED: u8 = 0x03;
 
 /// Decoded FD 3 synchronization message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,5 +457,16 @@ mod tests {
             decode_sync_frame(&bad_pid[..n]),
             Err(SyncCodecError::InvalidWorkerPid(0))
         ));
+    }
+
+    #[test]
+    fn test_boot_fd5_tokens_preserve_phase3_and_define_phase4() {
+        assert_eq!(BOOT_ACK_ENTERED, 0x02);
+        assert_eq!(BOOT_PRE_SEAL_READY, 0x01);
+        assert_eq!(BOOT_RELEASE_SEAL, 0x02);
+        assert_eq!(BOOT_ACK_SEALED, 0x03);
+        assert_ne!(BOOT_PRE_SEAL_READY, BOOT_RELEASE_SEAL);
+        assert_ne!(BOOT_RELEASE_SEAL, BOOT_ACK_SEALED);
+        assert_ne!(BOOT_PRE_SEAL_READY, BOOT_ACK_SEALED);
     }
 }

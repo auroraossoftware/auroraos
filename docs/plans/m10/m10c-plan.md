@@ -1,10 +1,10 @@
 # Milestone 10c Plan: Sandbox Implementation
 
 * **Plan Status:** Approved
-* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 In Progress (Gates 0 & 1 Complete; Gates 2–5 Pending)
-* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Phase 4 Gate 0 (documentation amendments) and Gate 1 (`aurora_seal` native extension) are complete and verified; Gates 2–5 (`bootstrap.py`, launcher/bundle validation, two-phase FD 5 barrier, and E2E integration) await separate authorization.
+* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 In Progress (Gates 0–3 Complete; Gate 3 Formally Accepted 2026-12-11; Gate 4 Not Started — Entry Gate Eligible for Review)
+* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Within Phase 4, Gates 0–3 are complete and Gate 3 is formally accepted based on the 2026-12-11 descriptor lifecycle audit; Gate 4 (`crates/aurora-ai` supervisor integration and E2E tests) has **not** started and its entry gate is now eligible for review (pending separate authorization).
 * **Date:** 2026-11-23
-* **Last Updated:** 2026-12-07
+* **Last Updated:** 2026-12-11
 * **Authoritative Architecture Context:**
   - [ADR-001: Core Daemon Language, Initial Worker Runtime, and Process Boundary](../../decisions/0001-core-daemon-and-worker-runtime-architecture.md)
   - [ADR-002: Capability and Permission Architecture](../../decisions/0002-capability-and-permission-architecture.md)
@@ -535,16 +535,42 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 
 ## 6. Phase 4 — Python Bootstrap Integration
 
-* **Phase 4 Entry Status:** **In Progress (Gates 0 & 1 Complete; Gates 2–5 Pending Authorization)** — Phases 1, 2, and 3 are Complete and Accepted (Phase 3 accepted 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Gate 0 (documentation) and Gate 1 (`aurora_seal.c`, `Makefile`, `.gitignore`, isolated native tests) are complete; Gates 2–5 remain unimplemented.
+* **Phase 4 Entry Status:** **In Progress (Gates 0–3 Complete; Gate 3 Accepted 2026-12-11; Gate 4 Not Started — Entry Gate Eligible for Review)** — Phases 1, 2, and 3 are Complete and Accepted (Phase 3 accepted 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Gate 0 (documentation), Gate 1 (`aurora_seal.c`, `Makefile`, `.gitignore`, isolated native tests), Gate 2 (`worker/bootstrap.py`, `worker/main.py`, `worker/test_bootstrap.py`), and Gate 3 (trusted launcher mode/FD contract & scoped `/app/worker` bundle) are complete; Gate 4 (`crates/aurora-ai` supervisor integration) has **not** started and its entry gate is eligible for review pending separate authorization.
+
+### 6.0 Gate 3 Formal Acceptance Record (11 December 2026)
+
+* **Status:** **ACCEPTED** (**M10c Phase 4 Gate 3 — Trusted Launcher and Application Bundle**)
+* **Acceptance Date:** 2026-12-11 (11 December 2026)
+* **Audit Basis:** Formally accepted based on the independent, read-only Final Gate 3 Descriptor Lifecycle Audit conducted on **11 December 2026** (0 Critical, 0 High, 0 Medium defects).
+* **Verified Controls & Contracts:**
+  - Fixed production descriptor contract (`FD 3` sync, `FD 4` cgroup gate reserved under both `--strict` and `--permissive`, `FD 5` two-phase bootstrap handshake, `--gate-ready-fd >= 10`, pre-launch open-FD checks, and duplicate singleton CLI argument rejection).
+  - Parent-death handshake protocol across `FDs 6–9` (`create_pdeath_pipes`, early post-fork peer endpoint closure, survival of `7`/`8` across rootfs teardown while `6`/`9` are already closed, and deterministic `arm_and_handshake` closure).
+  - Rootfs and pre-exec descriptor purge ordering (`purge_fds_except(10, preserve_fds)` inside `construct_and_pivot_rootfs_impl()` followed by `purge_fds_except(3, preserve_fds)` and two-hop `FD_CLOEXEC` on `FD 3` + `!FD_CLOEXEC` on `FD 5`).
+  - Exact 5-file descriptor-enumerated worker bundle allowlist (`__init__.py`, `bootstrap.py`, `aurora_seal.so`, `main.py`, `protocol.py`).
+  - Nonblocking `O_PATH | O_NOFOLLOW` + `fstat` + `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + identity-matched special-file validation and `pread` ELF64 LE `ET_DYN` `EM_X86_64` verification.
+  - Canonical root-owned `/usr/lib/aurora-ai/worker` production ownership vs. explicitly staged trusted-owner development bundle boundaries, with RO/`nosuid`/`nodev`/`!noexec` scoped `/app/worker` mounting.
+  - Fail-closed error paths and pre-`SANDBOX_READY` readiness boundaries across both `Production` and backward-compatible `LauncherProbe` modes.
+* **Verification Evidence:**
+  - **Rust Launcher Suite (`cargo test -p aurora-worker-launcher`):** **91 passed, 0 failed, 0 ignored** (unit + integration across `lib.rs`, `main.rs`, `gate3_bundle_rootfs_tests.rs`, `landlock_seccomp_tests.rs`, `launcher_isolation_tests.rs`, `phase3_sync_protocol_tests.rs`).
+  - **Python Worker & Bootstrap Suite (`make -C worker test`):** **51 passed, 0 failed, 1 skipped** (`test_apply_stage2_seal_fails_closed_without_no_new_privs` skipped because host container environment already enforces `PR_GET_NO_NEW_PRIVS == 1`).
+  - **Static & Hygiene Checks:** `cargo clippy -p aurora-worker-launcher --all-targets -- -D warnings` passed (0 warnings); `rustfmt --edition 2021 --check` passed; `git diff --check` passed.
+* **Non-Blocking Follow-Up Hardening (Low / Informational Audit Observations):**
+  - Separate per-FD binary launch subtests isolating single closed descriptors (`0`, `2`, `3`, strict `4`, or `5` individually) alongside an E2E `--permissive --mode production` launch omitting `--cgroup-gate-fd` (all covered currently via shared `require_open_fd()` / CLI checks and grouped closed-FD binary launches).
+  - Optional strict rejection if `--strict` and `--permissive` boolean flags are both passed on one invocation.
+  - Note that the launcher parent reaper proxy leaves caller-leaked FDs `>= 10` open until reaper exit (expecting `O_CLOEXEC` in supervisor), while the confined worker child purges all extraneous descriptors `>= 3`.
+  - Root-owned `/usr/lib/aurora-ai` `uid == 0` enforcement was verified unprivileged against non-root `/workspaces` paths, `/tmp` sticky-parent rejection, and `check_trusted_dir_stat()`/`check_trusted_file_stat()` rather than root-level host OS packaging.
+* **Gate 4 Transition Status:** **Gate 4 has NOT started.** Gate 4 (`crates/aurora-ai` supervisor integration and E2E sandbox tests) is now **eligible for entry-gate review only** (implementation requires separate authorization).
 
 ### 6.1 Objectives
 1. **Implement Isolated Python Interpreter Invocation & Canonical Bundle Deployment**:
-   - Launcher production `execve()` (`probe_exe.is_none()`): `/usr/bin/python3 -I -S -B /app/worker/bootstrap.py` (`argv = ["/usr/bin/python3", "-I", "-S", "-B", "/app/worker/bootstrap.py"]`).
+   - Launcher production `execve()` (`--mode production`, requiring fixed `--sync-fd 3`, `--boot-ack-fd 5`, `--app-dir`, optional `--cgroup-gate-fd 4` reserved even in `--permissive`, and optional `--gate-ready-fd >= 10` rejecting `0..=9` and duplicate singleton flags): `/usr/bin/python3 -I -S -B /app/worker/bootstrap.py` (`argv = ["/usr/bin/python3", "-I", "-S", "-B", "/app/worker/bootstrap.py"]`). Explicit `LauncherProbe` mode (`--mode launcher-probe` or legacy `--test-probe-exe`) remains isolated from production mode while preserving Phase 1–3 compatibility.
    - Sanitize environment variables: retain strictly `PYTHONUNBUFFERED=1`, `LC_ALL=C.UTF-8`, `LANG=C.UTF-8`.
-   - **Canonical Application-Bundle Deployment Model**:
-     - Canonical production path: `/usr/lib/aurora-ai` (containing `/usr/lib/aurora-ai/worker/{__init__.py, bootstrap.py, aurora_seal.so, main.py, protocol.py}`).
-     - Supervisor bundle resolution (`resolve_app_dir()` when `test_spawner.is_none()`): checks explicit `SupervisorConfig::app_dir` (`--app-dir`), adjacent `<exe_dir>/worker-bundle` (or `../worker-bundle`), canonical `/usr/lib/aurora-ai`, and `working_dir` **only** if `<working_dir>/worker/bootstrap.py` and `<working_dir>/worker/aurora_seal.so` exist; fails closed pre-spawn (`SandboxUnavailable`, zero restart-budget burn) if absent.
-     - Rootfs scoping & TOCTOU protections (`crates/aurora-worker-launcher/src/rootfs.rs`): in production mode (`probe_exe.is_none()`), create `/app` (`0555`) and bind-mount **only `<app_dir>/worker` read-only onto `/app/worker`** (never exposing `.git`, `crates/`, `docs/`, or `target/`). Immediately after read-only bind-mount/`pivot_root`, verify `/app/worker` and all 5 required files via `symlink_metadata()`/`fstat`: zero symlinks permitted, regular files/dir only, owned by supervisor/launcher EUID or UID `0`, no group/world write bits (`mode & 0o022 == 0`), `statvfs("/app/worker")` lacks `ST_NOEXEC` (required for `dlopen` of `aurora_seal.so`), and `/app/worker/aurora_seal.so` begins with a valid ELF64 `ET_DYN` `EM_X86_64` header; fail closed (`ERR_ROOTFS_FAILED` / `SANDBOX_FAILED(PRE_READINESS)`) on any violation.
+   - **Canonical Application-Bundle Deployment Model & Trust Boundaries**:
+     - **Production bundle**: Canonical path `/usr/lib/aurora-ai/worker` enforces strict root (`uid == 0`) ownership across all directory components (`/`, `/usr`, `/usr/lib`, `/usr/lib/aurora-ai`, `worker`) and all 5 runtime files, no `0o022` write bits (disallowing sticky world-writable parents), exact 5-file runtime allowlist `{__init__.py, bootstrap.py, aurora_seal.so, main.py, protocol.py}`, and read-only, `nosuid`, `nodev` sandbox mount without `noexec`.
+     - **Development bundle**: Explicitly selected staging directory (`--app-dir != /usr/lib/aurora-ai`) containing **only** the 5 approved runtime artifacts (`__init__.py`, `bootstrap.py`, `aurora_seal.so`, `main.py`, `protocol.py` — developers must stage these 5 files cleanly rather than pointing directly at a repository directory containing `test_*.py`, `__pycache__`, `.pyc`, `Makefile`, or `aurora_seal.c`). Same parent-directory and permission (`mode & 0o022 == 0`, allowing root-owned sticky `01777` intermediate parents like `/tmp`) checks apply alongside `uid == 0 || uid == developer/supervisor EUID` ownership; the selected developer/owner is trusted to control bundle contents.
+     - Supervisor bundle resolution (`resolve_app_dir()` in Gate 4): checks explicit `SupervisorConfig::app_dir` (`--app-dir`), adjacent `<exe_dir>/worker-bundle` (or `../worker-bundle`), canonical `/usr/lib/aurora-ai`, and staged bundle directories; fails closed pre-spawn (`SandboxUnavailable`, zero restart-budget burn) if absent.
+     - Rootfs scoping & TOCTOU protections (`crates/aurora-worker-launcher/src/rootfs.rs`): in `--mode production`, create `/app` (`0555`) and bind-mount **only `<app_dir>/worker` read-only onto `/app/worker`** (never exposing `.git`, `crates/`, `docs/`, or `target/`). Component-wise `O_DIRECTORY | O_NOFOLLOW` traversal in the host user namespace validates true host ownership (`0` only for canonical `/usr/lib/aurora-ai`; `0` or supervisor EUID for explicitly staged dev bundles), parent-directory permissions, `!ST_NOEXEC`, and an exact descriptor-enumerated 5-file allowlist; each required artifact is inspected nonblockingly via `O_PATH | O_NOFOLLOW` + `fstat` (`S_IFREG` only — rejecting FIFOs, sockets, devices, directories, and symlinks) before reopening with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, matching inode/size/mtime identity, and validating `aurora_seal.so` (`pread` ELF64 LE `ET_DYN` `EM_X86_64`). Bind-mounting uses `/proc/self/fd/<worker_mnt_fd>` inside the private mount namespace followed by `ro, nosuid, nodev` enforcement (`!ST_NOEXEC`) and post-mount FD-pinned identity re-verification; any violation fails closed (`ERR_ROOTFS_FAILED` / `SANDBOX_FAILED(PRE_READINESS)`) before `SANDBOX_READY`.
+     - **Integrity & Mutability Boundary**: A read-only bind mount prevents writes *through* the sandbox `/app/worker` mountpoint, but does **not** make the host's underlying source directory immutable, and descriptor pinning prevents path/symlink/special-file TOCTOU swaps rather than freezing host-side file contents against a malicious local owner. Production deployments rely on root-owned `/usr/lib/aurora-ai/worker` without untrusted host write access; `fs-verity` or immutable staging remain future integrity-hardening options.
 2. **Construct Trusted Native Sealing Module `aurora_seal`**:
    - Implement `worker/aurora_seal.c` using Python's Stable ABI (`#define Py_LIMITED_API 0x030A0000`, `#define PY_SSIZE_T_CLEAN`) exposing **exactly** `set_nondumpable()`, `get_dumpable()`, and `apply_stage2_seal()`.
    - Build via `worker/Makefile` pinning `PYTHON ?= /usr/bin/python3` (deriving include directory via `$(PYTHON)`'s `sysconfig.get_path('include')` to prevent host `PATH` Python version skew), hardening flags (`-std=c11 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now,-z,noexecstack`), and **no** `-lpython*` linkage; add `worker/aurora_seal.so` to `.gitignore`.
@@ -662,7 +688,13 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 [Phase 4.1: Native aurora_seal.c, worker/Makefile & .gitignore] (Gate 1)
        |
        v
-[Phase 4.2–4.5: bootstrap.py, Launcher/Bundle Validation, Two-Phase FD 5 Barrier & E2E Tests] (Gates 2–5: Pending)
+[Phase 4.2: bootstrap.py, worker.main --stdio-ipc & Disposable-Harness Tests] (Gate 2: Complete)
+       |
+       v
+[Phase 4.3: Trusted Launcher Fixed FD/Mode Contract & Scoped Bundle] (Gate 3: Accepted 2026-12-11)
+       |
+       v (Gate 4 Entry Gate Eligible for Review; Not Started)
+[Phase 4.4–4.5: Two-Phase FD 5 Supervisor Barrier & E2E Sandbox Tests] (Gate 4+: Not Started)
        |
        v (Verification Gate: m10c_end_to_end_sandbox_tests pass & 25/25 Python tests pass)
 [Milestone 10c Complete -> Handover to M10d Adversarial Verification]

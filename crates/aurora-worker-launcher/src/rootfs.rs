@@ -2,13 +2,13 @@
 
 use crate::LauncherError;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::mem;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-use std::os::unix::io::RawFd;
-use std::path::{Path, PathBuf};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Component, Path, PathBuf};
 
 #[repr(C)]
 struct MountAttr {
@@ -32,6 +32,66 @@ const MS_STRICTATIME_FLAG: libc::c_ulong = 1 << 24;
 
 const ST_NOEXEC_FLAG: libc::c_ulong = 8;
 const ST_NOSYMFOLLOW_FLAG: libc::c_ulong = 8192;
+
+/// Canonical production application bundle directory (strictly root-owned).
+pub const CANONICAL_PRODUCTION_APP_DIR: &str = "/usr/lib/aurora-ai";
+
+/// Exact set of runtime artifacts required inside `<app_dir>/worker`.
+pub const REQUIRED_WORKER_BUNDLE_FILES: [&str; 5] = [
+    "__init__.py",
+    "bootstrap.py",
+    "aurora_seal.so",
+    "main.py",
+    "protocol.py",
+];
+
+/// Returns `true` when `app_dir` identifies the canonical production installation (`/usr/lib/aurora-ai`).
+pub fn is_canonical_production_app_dir(app_dir: &Path) -> bool {
+    app_dir == Path::new(CANONICAL_PRODUCTION_APP_DIR)
+}
+
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const EV_CURRENT_BYTE: u8 = 1;
+const EV_CURRENT_U32: u32 = 1;
+const ET_DYN: u16 = 3;
+const EM_X86_64: u16 = 62;
+const ELF64_EHDR_SIZE: usize = 64;
+const ELF64_PHDR_SIZE: u16 = 56;
+const ELF64_SHDR_SIZE: u16 = 64;
+
+/// Kernel inode/size/mtime fingerprint captured from a pinned file descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+}
+
+/// Validated, FD-pinned production worker bundle (`<app_dir>/worker` + required files).
+#[derive(Debug)]
+pub struct PinnedWorkerBundle {
+    pub worker_dir_fd: OwnedFd,
+    pub file_fds: [OwnedFd; 5],
+    pub worker_id: FileIdentity,
+    pub file_ids: [FileIdentity; 5],
+}
+
+/// Explicit root filesystem target mode for `construct_and_pivot_rootfs_for_mode`.
+pub enum RootfsTarget<'a> {
+    Production {
+        app_dir: &'a Path,
+        pinned_bundle: Box<PinnedWorkerBundle>,
+    },
+    LauncherProbe {
+        app_dir: Option<&'a Path>,
+        probe_exe: &'a Path,
+        force_mount_fallback: bool,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtimeMode {
@@ -805,7 +865,764 @@ pub fn validate_sandbox_root(dir: &Path) -> Result<PathBuf, LauncherError> {
     Ok(dir.to_path_buf())
 }
 
-/// Assembles the minimal root filesystem with default fallback selection.
+/// Relocates `fd` to descriptor `>= 20` with `FD_CLOEXEC` so bundle descriptors never collide
+/// with reserved supervisor/pdeath descriptors (`0..=9`).
+fn stage_fd_above_20(fd: OwnedFd) -> Result<OwnedFd, LauncherError> {
+    let raw = fd.as_raw_fd();
+    if raw >= 20 {
+        return Ok(fd);
+    }
+    let dup = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 20) };
+    if dup < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::Os("fcntl(F_DUPFD_CLOEXEC, 20)", errno));
+    }
+    drop(fd);
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+}
+
+fn fstat_raw(fd: RawFd, label: &str) -> Result<libc::stat, LauncherError> {
+    let mut st: libc::stat = unsafe { mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::RootfsAssembly(format!(
+            "fstat failed on {label}: errno {errno}"
+        )));
+    }
+    Ok(st)
+}
+
+fn identity_from_stat(st: &libc::stat) -> FileIdentity {
+    FileIdentity {
+        dev: st.st_dev,
+        ino: st.st_ino,
+        size: st.st_size as u64,
+        mtime_sec: st.st_mtime,
+        mtime_nsec: st.st_mtime_nsec,
+    }
+}
+
+fn verify_no_noexec_on_fd(fd: RawFd, label: &str) -> Result<(), LauncherError> {
+    let mut vfs: libc::statvfs = unsafe { mem::zeroed() };
+    if unsafe { libc::fstatvfs(fd, &mut vfs) } != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::RootfsAssembly(format!(
+            "fstatvfs failed on {label}: errno {errno}"
+        )));
+    }
+    if (vfs.f_flag & ST_NOEXEC_FLAG) != 0 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Bundle filesystem at {label} is mounted noexec (flags: 0x{:x}); cannot load aurora_seal.so",
+            vfs.f_flag
+        )));
+    }
+    Ok(())
+}
+
+fn open_dir_nofollow(
+    parent_fd: Option<RawFd>,
+    name: &CStr,
+    label: &str,
+) -> Result<OwnedFd, LauncherError> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let raw = match parent_fd {
+        Some(pfd) => unsafe { libc::openat(pfd, name.as_ptr(), flags) },
+        None => unsafe { libc::open(name.as_ptr(), flags) },
+    };
+    if raw < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let mut is_symlink = errno == libc::ELOOP;
+        if errno == libc::ENOTDIR {
+            let mut lst: libc::stat = unsafe { mem::zeroed() };
+            let rc = match parent_fd {
+                Some(pfd) => unsafe {
+                    libc::fstatat(pfd, name.as_ptr(), &mut lst, libc::AT_SYMLINK_NOFOLLOW)
+                },
+                None => unsafe { libc::lstat(name.as_ptr(), &mut lst) },
+            };
+            if rc == 0 && (lst.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                is_symlink = true;
+            }
+        }
+        let detail = if is_symlink {
+            "symlink encountered (O_NOFOLLOW rejected)"
+        } else if errno == libc::ENOTDIR {
+            "expected directory, found non-directory"
+        } else if errno == libc::ENOENT {
+            "path does not exist"
+        } else {
+            "openat failed"
+        };
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Untrusted bundle path component {label}: {detail} (errno {errno})"
+        )));
+    }
+    stage_fd_above_20(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn reject_if_not_regular_file(st: &libc::stat, label: &str) -> Result<(), LauncherError> {
+    let fmt = st.st_mode & libc::S_IFMT;
+    if fmt == libc::S_IFREG {
+        return Ok(());
+    }
+    let kind = match fmt {
+        libc::S_IFIFO => "FIFO",
+        libc::S_IFSOCK => "socket",
+        libc::S_IFCHR => "character device",
+        libc::S_IFBLK => "block device",
+        libc::S_IFDIR => "directory",
+        libc::S_IFLNK => "symlink",
+        _ => "non-regular file",
+    };
+    Err(LauncherError::RootfsAssembly(format!(
+        "Invalid bundle file {label}: expected regular file, found {kind}"
+    )))
+}
+
+fn open_file_nofollow(
+    parent_fd: RawFd,
+    name: &CStr,
+    label: &str,
+) -> Result<OwnedFd, LauncherError> {
+    // Step 1: Open without following symlinks using O_PATH so FIFOs/devices/sockets never block or trigger driver opens.
+    let path_flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let raw_path_fd = unsafe { libc::openat(parent_fd, name.as_ptr(), path_flags) };
+    if raw_path_fd < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let detail = if errno == libc::ELOOP {
+            "symlink encountered (O_NOFOLLOW rejected)"
+        } else if errno == libc::ENOENT {
+            "required bundle file missing"
+        } else {
+            "openat(O_PATH) failed"
+        };
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Invalid bundle file {label}: {detail} (errno {errno})"
+        )));
+    }
+    let path_fd = stage_fd_above_20(unsafe { OwnedFd::from_raw_fd(raw_path_fd) })?;
+
+    // Step 2 & 3: Inspect type via fstat and reject anything other than a regular file.
+    let path_st = fstat_raw(path_fd.as_raw_fd(), label)?;
+    reject_if_not_regular_file(&path_st, label)?;
+
+    // Step 4: Open verified regular file for read-only inspection with O_NONBLOCK safeguard.
+    let read_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let raw_read_fd = unsafe { libc::openat(parent_fd, name.as_ptr(), read_flags) };
+    if raw_read_fd < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let detail = if errno == libc::ELOOP {
+            "symlink encountered (O_NOFOLLOW rejected)"
+        } else if errno == libc::ENOENT {
+            "required bundle file missing"
+        } else {
+            "openat(O_RDONLY | O_NONBLOCK) failed"
+        };
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Invalid bundle file {label}: {detail} (errno {errno})"
+        )));
+    }
+    let read_fd = stage_fd_above_20(unsafe { OwnedFd::from_raw_fd(raw_read_fd) })?;
+
+    // Step 5: Verify readable FD is still a regular file and matches the O_PATH object's identity.
+    let read_st = fstat_raw(read_fd.as_raw_fd(), label)?;
+    reject_if_not_regular_file(&read_st, label)?;
+    if identity_from_stat(&read_st) != identity_from_stat(&path_st)
+        || read_st.st_uid != path_st.st_uid
+        || read_st.st_mode != path_st.st_mode
+    {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "TOCTOU mismatch opening bundle file {label}: descriptor identity changed"
+        )));
+    }
+
+    drop(path_fd);
+    Ok(read_fd)
+}
+
+/// Descriptor-based directory enumeration enforcing that `<app_dir>/worker` contains
+/// strictly the 5 approved runtime artifacts in `REQUIRED_WORKER_BUNDLE_FILES`.
+fn verify_bundle_allowlist_fd(dir_fd: RawFd, label: &str) -> Result<(), LauncherError> {
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 20) };
+    if dup_fd < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::Os(
+            "fcntl(F_DUPFD_CLOEXEC, 20) for bundle allowlist",
+            errno,
+        ));
+    }
+    if unsafe { libc::lseek(dup_fd, 0, libc::SEEK_SET) } < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        unsafe { libc::close(dup_fd) };
+        return Err(LauncherError::RootfsAssembly(format!(
+            "lseek failed enumerating bundle {label}: errno {errno}"
+        )));
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        unsafe { libc::close(dup_fd) };
+        return Err(LauncherError::RootfsAssembly(format!(
+            "fdopendir failed on bundle {label}: errno {errno}"
+        )));
+    }
+    let _guard = DirGuard(dirp);
+
+    let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+    loop {
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            let errno = unsafe { *libc::__errno_location() };
+            if errno != 0 {
+                return Err(LauncherError::RootfsAssembly(format!(
+                    "readdir failed on bundle {label}: errno {errno}"
+                )));
+            }
+            break;
+        }
+        let name_bytes = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let matched = REQUIRED_WORKER_BUNDLE_FILES
+            .iter()
+            .copied()
+            .find(|approved| approved.as_bytes() == name_bytes);
+        match matched {
+            Some(approved) => {
+                if !seen.insert(approved) {
+                    return Err(LauncherError::RootfsAssembly(format!(
+                        "Duplicate entry '{approved}' in worker bundle {label}"
+                    )));
+                }
+            }
+            None => {
+                return Err(LauncherError::RootfsAssembly(format!(
+                    "Unapproved entry '{}' in worker bundle {label}; only the 5 approved runtime artifacts are permitted",
+                    String::from_utf8_lossy(name_bytes)
+                )));
+            }
+        }
+    }
+
+    for required in REQUIRED_WORKER_BUNDLE_FILES {
+        if !seen.contains(required) {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Invalid bundle file {label}/{required}: required bundle file missing"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn check_trusted_dir_stat(
+    st: &libc::stat,
+    trusted_uid: libc::uid_t,
+    require_root_owner: bool,
+    allow_sticky_root_tmp: bool,
+    label: &str,
+) -> Result<(), LauncherError> {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Bundle path {label} is not a directory"
+        )));
+    }
+    if require_root_owner {
+        if st.st_uid != 0 {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Untrusted ownership on canonical production path {label}: uid={}, expected 0 (root)",
+                st.st_uid
+            )));
+        }
+    } else if st.st_uid != 0 && st.st_uid != trusted_uid {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Untrusted ownership on {label}: uid={}, expected 0 or {trusted_uid}",
+            st.st_uid
+        )));
+    }
+    let perm = st.st_mode & 0o7777;
+    if (perm & 0o022) != 0 {
+        let sticky_root_dir = allow_sticky_root_tmp
+            && !require_root_owner
+            && st.st_uid == 0
+            && (perm & libc::S_ISVTX) != 0;
+        if !sticky_root_dir {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Untrusted group/world write permission on {label} (mode {:o})",
+                perm
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an ELF64 little-endian x86_64 shared object (`ET_DYN`, `EM_X86_64`) using `pread`
+/// on a pinned file descriptor (never re-resolving pathnames).
+pub fn validate_elf64_shared_object_fd(
+    fd: RawFd,
+    file_size: u64,
+    label: &str,
+) -> Result<(), LauncherError> {
+    if file_size < ELF64_EHDR_SIZE as u64 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} is empty or truncated ({file_size} bytes < {ELF64_EHDR_SIZE})"
+        )));
+    }
+
+    let mut ehdr = [0u8; ELF64_EHDR_SIZE];
+    let mut off = 0usize;
+    while off < ehdr.len() {
+        let n = unsafe {
+            libc::pread(
+                fd,
+                ehdr[off..].as_mut_ptr() as *mut libc::c_void,
+                ehdr.len() - off,
+                off as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
+            }
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Failed reading ELF64 header of {label}: errno {errno}"
+            )));
+        }
+        if n == 0 {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "{label} truncated while reading ELF64 header"
+            )));
+        }
+        off += n as usize;
+    }
+
+    if ehdr[0..4] != ELF_MAGIC {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} has invalid ELF magic"
+        )));
+    }
+    if ehdr[4] != ELFCLASS64 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} is not ELF64 (class={})",
+            ehdr[4]
+        )));
+    }
+    if ehdr[5] != ELFDATA2LSB {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} is not little-endian ELF (data={})",
+            ehdr[5]
+        )));
+    }
+    if ehdr[6] != EV_CURRENT_BYTE {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} has invalid ELF ident version ({})",
+            ehdr[6]
+        )));
+    }
+
+    let e_type = u16::from_le_bytes(ehdr[16..18].try_into().unwrap());
+    let e_machine = u16::from_le_bytes(ehdr[18..20].try_into().unwrap());
+    let e_version = u32::from_le_bytes(ehdr[20..24].try_into().unwrap());
+    let e_phoff = u64::from_le_bytes(ehdr[32..40].try_into().unwrap());
+    let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into().unwrap());
+    let e_ehsize = u16::from_le_bytes(ehdr[52..54].try_into().unwrap());
+    let e_phentsize = u16::from_le_bytes(ehdr[54..56].try_into().unwrap());
+    let e_phnum = u16::from_le_bytes(ehdr[56..58].try_into().unwrap());
+    let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().unwrap());
+    let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().unwrap());
+
+    if e_type != ET_DYN {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} must be ET_DYN shared object (e_type={e_type})"
+        )));
+    }
+    if e_machine != EM_X86_64 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} must target EM_X86_64 (e_machine={e_machine})"
+        )));
+    }
+    if e_version != EV_CURRENT_U32 || e_ehsize != ELF64_EHDR_SIZE as u16 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} has invalid ELF64 version/ehsize ({e_version}/{e_ehsize})"
+        )));
+    }
+    if e_phoff < ELF64_EHDR_SIZE as u64 || e_phnum == 0 || e_phentsize != ELF64_PHDR_SIZE {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} has invalid ELF64 program header table (phoff={e_phoff}, phentsize={e_phentsize}, phnum={e_phnum})"
+        )));
+    }
+    let ph_end = e_phoff
+        .checked_add((e_phnum as u64) * (ELF64_PHDR_SIZE as u64))
+        .ok_or_else(|| LauncherError::RootfsAssembly(format!("{label} phdr size overflow")))?;
+    if ph_end > file_size {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} is truncated (phdr end {ph_end} > file size {file_size})"
+        )));
+    }
+    if e_shnum > 0 {
+        if e_shentsize != ELF64_SHDR_SIZE || e_shoff < ELF64_EHDR_SIZE as u64 {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "{label} has invalid ELF64 section header table (shoff={e_shoff}, shentsize={e_shentsize}, shnum={e_shnum})"
+            )));
+        }
+        let sh_end = e_shoff
+            .checked_add((e_shnum as u64) * (ELF64_SHDR_SIZE as u64))
+            .ok_or_else(|| LauncherError::RootfsAssembly(format!("{label} shdr size overflow")))?;
+        if sh_end > file_size {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "{label} is truncated (shdr end {sh_end} > file size {file_size})"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Walks `app_dir` component-by-component from `/` using `openat(..., O_DIRECTORY | O_NOFOLLOW)`
+/// down to `<app_dir>/worker` and returns the pinned directory descriptor for `worker`.
+fn traverse_and_pin_worker_dir(
+    app_dir: &Path,
+    trusted_uid: Option<libc::uid_t>,
+    require_root_owner: bool,
+) -> Result<OwnedFd, LauncherError> {
+    if !app_dir.is_absolute() {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "app_dir must be an absolute path: {}",
+            app_dir.display()
+        )));
+    }
+
+    let mut normal_parts: Vec<CString> = Vec::new();
+    for comp in app_dir.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(part) => {
+                let c = CString::new(part.as_bytes()).map_err(|_| {
+                    LauncherError::RootfsAssembly(format!(
+                        "app_dir contains interior NUL: {}",
+                        app_dir.display()
+                    ))
+                })?;
+                normal_parts.push(c);
+            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(LauncherError::RootfsAssembly(format!(
+                    "app_dir contains disallowed path component: {}",
+                    app_dir.display()
+                )));
+            }
+        }
+    }
+
+    if normal_parts.is_empty() {
+        return Err(LauncherError::RootfsAssembly(
+            "app_dir cannot be '/'".to_string(),
+        ));
+    }
+
+    let slash_c = CString::new("/").unwrap();
+    let mut cur_fd = open_dir_nofollow(None, &slash_c, "/")?;
+    if let Some(uid) = trusted_uid {
+        let root_st = fstat_raw(cur_fd.as_raw_fd(), "/")?;
+        check_trusted_dir_stat(&root_st, uid, require_root_owner, !require_root_owner, "/")?;
+    }
+
+    let mut traversed = PathBuf::from("/");
+    for (idx, part_c) in normal_parts.iter().enumerate() {
+        let part_os = OsStr::from_bytes(part_c.as_bytes());
+        traversed.push(Path::new(part_os));
+        let label = traversed.display().to_string();
+        let next_fd = open_dir_nofollow(Some(cur_fd.as_raw_fd()), part_c, &label)?;
+        if let Some(uid) = trusted_uid {
+            let st = fstat_raw(next_fd.as_raw_fd(), &label)?;
+            let is_app_dir = idx + 1 == normal_parts.len();
+            check_trusted_dir_stat(
+                &st,
+                uid,
+                require_root_owner,
+                !require_root_owner && !is_app_dir,
+                &label,
+            )?;
+        }
+        cur_fd = next_fd;
+    }
+
+    let worker_c = CString::new("worker").unwrap();
+    let worker_label = app_dir.join("worker").display().to_string();
+    let worker_fd = open_dir_nofollow(Some(cur_fd.as_raw_fd()), &worker_c, &worker_label)?;
+    if let Some(uid) = trusted_uid {
+        let worker_st = fstat_raw(worker_fd.as_raw_fd(), &worker_label)?;
+        check_trusted_dir_stat(&worker_st, uid, require_root_owner, false, &worker_label)?;
+    }
+
+    Ok(worker_fd)
+}
+
+/// Validates and pins the production worker bundle (`<app_dir>/worker`) and all 5 required
+/// runtime artifacts in the host user namespace *before* `unshare_user_ns()`.
+///
+/// Canonical `/usr/lib/aurora-ai` enforces strict root (`uid == 0`) ownership across every
+/// directory component and bundle file; explicitly selected development staging directories
+/// permit `uid == 0` or `trusted_uid` (developer/supervisor EUID).
+pub fn validate_and_pin_worker_bundle(
+    app_dir: &Path,
+    trusted_uid: libc::uid_t,
+) -> Result<PinnedWorkerBundle, LauncherError> {
+    let require_root_owner = is_canonical_production_app_dir(app_dir);
+    validate_and_pin_worker_bundle_with_policy(app_dir, trusted_uid, require_root_owner)
+}
+
+fn check_trusted_file_stat(
+    st: &libc::stat,
+    trusted_uid: libc::uid_t,
+    require_root_owner: bool,
+    file_label: &str,
+) -> Result<(), LauncherError> {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Bundle artifact {file_label} is not a regular file"
+        )));
+    }
+    if require_root_owner {
+        if st.st_uid != 0 {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Untrusted ownership on canonical production artifact {file_label}: uid={}, expected 0 (root)",
+                st.st_uid
+            )));
+        }
+    } else if st.st_uid != 0 && st.st_uid != trusted_uid {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Untrusted ownership on {file_label}: uid={}, expected 0 or {trusted_uid}",
+            st.st_uid
+        )));
+    }
+    let perm = st.st_mode & 0o7777;
+    if (perm & 0o022) != 0 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Untrusted group/world write permission on {file_label} (mode {:o})",
+            perm
+        )));
+    }
+    if st.st_size <= 0 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Bundle artifact {file_label} must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_and_pin_worker_bundle_with_policy(
+    app_dir: &Path,
+    trusted_uid: libc::uid_t,
+    require_root_owner: bool,
+) -> Result<PinnedWorkerBundle, LauncherError> {
+    let worker_dir_fd =
+        traverse_and_pin_worker_dir(app_dir, Some(trusted_uid), require_root_owner)?;
+    let worker_label = app_dir.join("worker").display().to_string();
+    let worker_st = fstat_raw(worker_dir_fd.as_raw_fd(), &worker_label)?;
+    let worker_id = identity_from_stat(&worker_st);
+
+    verify_no_noexec_on_fd(worker_dir_fd.as_raw_fd(), &worker_label)?;
+    verify_bundle_allowlist_fd(worker_dir_fd.as_raw_fd(), &worker_label)?;
+
+    let mut file_fds_vec = Vec::with_capacity(REQUIRED_WORKER_BUNDLE_FILES.len());
+    let mut file_ids_vec = Vec::with_capacity(REQUIRED_WORKER_BUNDLE_FILES.len());
+
+    for name in REQUIRED_WORKER_BUNDLE_FILES {
+        let name_c = CString::new(name).unwrap();
+        let file_label = format!("{worker_label}/{name}");
+        let file_fd = open_file_nofollow(worker_dir_fd.as_raw_fd(), &name_c, &file_label)?;
+        let st = fstat_raw(file_fd.as_raw_fd(), &file_label)?;
+        check_trusted_file_stat(&st, trusted_uid, require_root_owner, &file_label)?;
+        if name == "aurora_seal.so" {
+            validate_elf64_shared_object_fd(file_fd.as_raw_fd(), st.st_size as u64, &file_label)?;
+        }
+        file_ids_vec.push(identity_from_stat(&st));
+        file_fds_vec.push(file_fd);
+    }
+
+    let file_fds: [OwnedFd; 5] = file_fds_vec.try_into().map_err(|_| {
+        LauncherError::RootfsAssembly("Internal bundle file FD count mismatch".into())
+    })?;
+    let file_ids: [FileIdentity; 5] = file_ids_vec.try_into().map_err(|_| {
+        LauncherError::RootfsAssembly("Internal bundle file ID count mismatch".into())
+    })?;
+
+    Ok(PinnedWorkerBundle {
+        worker_dir_fd,
+        file_fds,
+        worker_id,
+        file_ids,
+    })
+}
+
+fn verify_worker_dir_matches_pinned(
+    dir_fd: RawFd,
+    pinned: &PinnedWorkerBundle,
+    label: &str,
+) -> Result<(), LauncherError> {
+    let dir_st = fstat_raw(dir_fd, label)?;
+    if (dir_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} is no longer a directory"
+        )));
+    }
+    if (dir_st.st_mode & 0o022) != 0 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "{label} gained group/world write permissions (mode {:o})",
+            dir_st.st_mode & 0o7777
+        )));
+    }
+    let dir_id = identity_from_stat(&dir_st);
+    if dir_id.dev != pinned.worker_id.dev || dir_id.ino != pinned.worker_id.ino {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "TOCTOU mismatch on {label}: expected (dev={}, ino={}), got (dev={}, ino={})",
+            pinned.worker_id.dev, pinned.worker_id.ino, dir_id.dev, dir_id.ino
+        )));
+    }
+    verify_no_noexec_on_fd(dir_fd, label)?;
+    verify_bundle_allowlist_fd(dir_fd, label)?;
+
+    for (idx, name) in REQUIRED_WORKER_BUNDLE_FILES.iter().enumerate() {
+        let name_c = CString::new(*name).unwrap();
+        let file_label = format!("{label}/{name}");
+        let fd = open_file_nofollow(dir_fd, &name_c, &file_label)?;
+        let st = fstat_raw(fd.as_raw_fd(), &file_label)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "TOCTOU mismatch: {file_label} is not a regular file"
+            )));
+        }
+        if (st.st_mode & 0o022) != 0 {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "TOCTOU mismatch: {file_label} gained group/world write permissions (mode {:o})",
+                st.st_mode & 0o7777
+            )));
+        }
+        let fid = identity_from_stat(&st);
+        let expected = pinned.file_ids[idx];
+        if fid != expected {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "TOCTOU mismatch on {file_label}: expected {expected:?}, got {fid:?}"
+            )));
+        }
+        if *name == "aurora_seal.so" {
+            validate_elf64_shared_object_fd(fd.as_raw_fd(), st.st_size as u64, &file_label)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Re-opens `<app_dir>/worker` inside the child's private mount namespace via component-wise
+/// `O_NOFOLLOW` traversal so the descriptor belongs to `current->nsproxy->mnt_ns`, and
+/// verifies every pinned `(st_dev, st_ino, st_size, mtime)` identity matches `pinned`.
+pub fn repin_and_verify_in_mount_ns(
+    app_dir: &Path,
+    pinned: &PinnedWorkerBundle,
+) -> Result<OwnedFd, LauncherError> {
+    let worker_fd = traverse_and_pin_worker_dir(app_dir, None, false)?;
+    let label = app_dir.join("worker").display().to_string();
+    verify_worker_dir_matches_pinned(worker_fd.as_raw_fd(), pinned, &label)?;
+    Ok(worker_fd)
+}
+
+/// Verifies the mounted read-only `/app/worker` directory via FD-pinned `O_NOFOLLOW` checks,
+/// `fstatvfs` (`ST_RDONLY | ST_NOSUID | ST_NODEV` and `!ST_NOEXEC`), inode/size/mtime equality
+/// against `pinned`, and ELF64 validation of `aurora_seal.so`.
+pub fn verify_mounted_worker_bundle(
+    mounted_worker_dir: &Path,
+    pinned: &PinnedWorkerBundle,
+) -> Result<(), LauncherError> {
+    let path_c = path_to_cstring(mounted_worker_dir)?;
+    let label = mounted_worker_dir.display().to_string();
+    let mounted_fd = open_dir_nofollow(None, &path_c, &label)?;
+
+    let mut vfs: libc::statvfs = unsafe { mem::zeroed() };
+    if unsafe { libc::fstatvfs(mounted_fd.as_raw_fd(), &mut vfs) } != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::RootfsAssembly(format!(
+            "fstatvfs failed on mounted {label}: errno {errno}"
+        )));
+    }
+    let required = (libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV) as libc::c_ulong;
+    if (vfs.f_flag & required) != required {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Mounted bundle {label} missing ro/nosuid/nodev flags (flags: 0x{:x})",
+            vfs.f_flag
+        )));
+    }
+    if (vfs.f_flag & ST_NOEXEC_FLAG) != 0 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Mounted bundle {label} unexpectedly has ST_NOEXEC (flags: 0x{:x})",
+            vfs.f_flag
+        )));
+    }
+
+    verify_worker_dir_matches_pinned(mounted_fd.as_raw_fd(), pinned, &label)
+}
+
+/// Bind-mounts only the FD-pinned `<app_dir>/worker` onto `<sandbox>/app/worker` read-only,
+/// locks `/app` to `0555`, and performs post-mount TOCTOU verification.
+fn mount_production_worker_bundle(
+    sandbox_path: &Path,
+    app_dir: &Path,
+    pinned: PinnedWorkerBundle,
+) -> Result<(), LauncherError> {
+    let worker_mnt_fd = repin_and_verify_in_mount_ns(app_dir, &pinned)?;
+
+    let sandbox_app = sandbox_path.join("app");
+    fs::set_permissions(&sandbox_app, fs::Permissions::from_mode(0o755))
+        .map_err(LauncherError::Io)?;
+    let sandbox_worker = sandbox_app.join("worker");
+    fs::create_dir(&sandbox_worker).map_err(LauncherError::Io)?;
+
+    let fd_src_path = PathBuf::from(format!("/proc/self/fd/{}", worker_mnt_fd.as_raw_fd()));
+    let src_c = path_to_cstring(&fd_src_path)?;
+    let dst_c = path_to_cstring(&sandbox_worker)?;
+
+    // Non-recursive MS_BIND of the pinned directory FD onto /app/worker only.
+    let ret = unsafe {
+        libc::mount(
+            src_c.as_ptr(),
+            dst_c.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    let bind_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    drop(worker_mnt_fd);
+    if ret != 0 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Pinned bind mount onto {} failed: errno {bind_errno}",
+            sandbox_worker.display()
+        )));
+    }
+
+    set_mount_readonly(&sandbox_worker, false, true, true, false)?;
+    fs::set_permissions(&sandbox_app, fs::Permissions::from_mode(0o555))
+        .map_err(LauncherError::Io)?;
+    verify_mounted_worker_bundle(&sandbox_worker, &pinned)?;
+    drop(pinned);
+    Ok(())
+}
+
+/// Assembles the minimal root filesystem with default fallback selection (legacy/probe entry point).
 pub fn construct_and_pivot_rootfs(
     strict_mode: bool,
     sandbox_path: &Path,
@@ -815,14 +1632,73 @@ pub fn construct_and_pivot_rootfs(
     construct_and_pivot_rootfs_with_options(strict_mode, sandbox_path, app_dir, probe_exe, false)
 }
 
-/// Assembles the minimal root filesystem, procfs, minimal /dev, private /tmp,
-/// executes pivot_root, detaches the old root, and purges setup file descriptors >= 10.
+/// Assembles the minimal root filesystem for legacy/probe callers with optional mount fallback.
 pub fn construct_and_pivot_rootfs_with_options(
     strict_mode: bool,
     sandbox_path: &Path,
     app_dir: Option<&Path>,
     probe_exe: Option<&Path>,
     force_mount_fallback: bool,
+) -> Result<(), LauncherError> {
+    construct_and_pivot_rootfs_impl(
+        strict_mode,
+        sandbox_path,
+        None,
+        app_dir,
+        probe_exe,
+        force_mount_fallback,
+        &[],
+    )
+}
+
+/// Assembles the minimal root filesystem for an explicit `RootfsTarget` mode,
+/// preserving `preserve_fds` when purging intermediate setup descriptors `>= 10`.
+pub fn construct_and_pivot_rootfs_for_mode(
+    strict_mode: bool,
+    sandbox_path: &Path,
+    target: RootfsTarget<'_>,
+    preserve_fds: &[RawFd],
+) -> Result<(), LauncherError> {
+    match target {
+        RootfsTarget::Production {
+            app_dir,
+            pinned_bundle,
+        } => construct_and_pivot_rootfs_impl(
+            strict_mode,
+            sandbox_path,
+            Some((app_dir, *pinned_bundle)),
+            None,
+            None,
+            false,
+            preserve_fds,
+        ),
+        RootfsTarget::LauncherProbe {
+            app_dir,
+            probe_exe,
+            force_mount_fallback,
+        } => construct_and_pivot_rootfs_impl(
+            strict_mode,
+            sandbox_path,
+            None,
+            app_dir,
+            Some(probe_exe),
+            force_mount_fallback,
+            preserve_fds,
+        ),
+    }
+}
+
+/// Assembles the minimal root filesystem, procfs, minimal /dev, private /tmp,
+/// executes pivot_root, detaches the old root, and purges setup file descriptors >= 10
+/// (excluding `preserve_fds`).
+fn construct_and_pivot_rootfs_impl(
+    strict_mode: bool,
+    sandbox_path: &Path,
+    production_bundle: Option<(&Path, PinnedWorkerBundle)>,
+    probe_app_dir: Option<&Path>,
+    probe_exe: Option<&Path>,
+    force_mount_fallback: bool,
+    preserve_fds: &[RawFd],
 ) -> Result<(), LauncherError> {
     // 1. Ensure private mount propagation on "/"
     let slash = CString::new("/").map_err(|e| LauncherError::RootfsAssembly(e.to_string()))?;
@@ -897,8 +1773,12 @@ pub fn construct_and_pivot_rootfs_with_options(
         }
     }
 
-    // 5. Bind-mount application directory if provided or exists on host
-    if let Some(app) = app_dir {
+    // 5. Mount application directory:
+    //    - Production mode: mount ONLY FD-pinned `<app_dir>/worker` read-only at `/app/worker`.
+    //    - LauncherProbe mode: preserve Phase 1-3 `/app` bind-mount compatibility.
+    if let Some((prod_app_dir, pinned_bundle)) = production_bundle {
+        mount_production_worker_bundle(sandbox_path, prod_app_dir, pinned_bundle)?;
+    } else if let Some(app) = probe_app_dir {
         if !app.exists() {
             return Err(LauncherError::RootfsAssembly(format!(
                 "Configured app_dir {} does not exist",
@@ -1124,8 +2004,8 @@ pub fn construct_and_pivot_rootfs_with_options(
     }
     fs::remove_dir("/put_old").map_err(LauncherError::Io)?;
 
-    // 11. Purge intermediate setup file descriptors >= 10
-    purge_setup_fds(10);
+    // 11. Purge intermediate setup file descriptors >= 10 while preserving explicit survivor FDs
+    purge_fds_except(10, preserve_fds);
 
     Ok(())
 }
@@ -1539,5 +2419,451 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("missing from post-modification"));
+    }
+
+    fn minimal_valid_elf64_so() -> Vec<u8> {
+        let mut buf = vec![0u8; 120];
+        buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf
+    }
+
+    fn make_bundle_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "aurora-rootfs-bundle-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let worker = root.join("worker");
+        fs::create_dir_all(&worker).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        for name in REQUIRED_WORKER_BUNDLE_FILES {
+            let p = worker.join(name);
+            if name == "aurora_seal.so" {
+                fs::write(&p, minimal_valid_elf64_so()).unwrap();
+            } else {
+                fs::write(&p, b"# stub\n").unwrap();
+            }
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn test_bundle_validation_accepts_valid_minimal_and_rejects_defects() {
+        let euid = unsafe { libc::geteuid() };
+
+        // 1. Valid minimal bundle succeeds
+        let ok_root = make_bundle_temp_dir("ok");
+        let pinned = validate_and_pin_worker_bundle(&ok_root, euid).unwrap();
+        assert!(pinned.worker_dir_fd.as_raw_fd() >= 20);
+        for f in &pinned.file_fds {
+            assert!(f.as_raw_fd() >= 20);
+        }
+        drop(pinned);
+        let _ = fs::remove_dir_all(&ok_root);
+
+        // 2. Missing each required file fails closed
+        for missing in REQUIRED_WORKER_BUNDLE_FILES {
+            let root = make_bundle_temp_dir("missing");
+            fs::remove_file(root.join("worker").join(missing)).unwrap();
+            let err = validate_and_pin_worker_bundle(&root, euid).unwrap_err();
+            assert!(
+                err.to_string().contains("missing") || err.to_string().contains("Untrusted"),
+                "Unexpected err for missing {missing}: {err}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 3. Symlinked directory and symlinked file fail closed
+        let sym_root = make_bundle_temp_dir("sym");
+        let real_worker = sym_root.join("real_worker");
+        fs::rename(sym_root.join("worker"), &real_worker).unwrap();
+        symlink(&real_worker, sym_root.join("worker")).unwrap();
+        let err_sym_dir = validate_and_pin_worker_bundle(&sym_root, euid).unwrap_err();
+        assert!(err_sym_dir.to_string().contains("symlink"));
+        let _ = fs::remove_dir_all(&sym_root);
+
+        let sym_file_root = make_bundle_temp_dir("symfile");
+        let boot_p = sym_file_root.join("worker/bootstrap.py");
+        fs::remove_file(&boot_p).unwrap();
+        symlink(sym_file_root.join("worker/main.py"), &boot_p).unwrap();
+        let err_sym_file = validate_and_pin_worker_bundle(&sym_file_root, euid).unwrap_err();
+        assert!(err_sym_file.to_string().contains("symlink"));
+        let _ = fs::remove_dir_all(&sym_file_root);
+
+        // 4. Wrong file type (directory instead of regular file)
+        let dir_file_root = make_bundle_temp_dir("wrongtype");
+        let proto_p = dir_file_root.join("worker/protocol.py");
+        fs::remove_file(&proto_p).unwrap();
+        fs::create_dir(&proto_p).unwrap();
+        let err_type = validate_and_pin_worker_bundle(&dir_file_root, euid).unwrap_err();
+        assert!(err_type.to_string().contains("directory"));
+        let _ = fs::remove_dir_all(&dir_file_root);
+
+        // 5. Group/world writable permissions on file, worker dir, app_dir, and non-sticky parent
+        let perm_root = make_bundle_temp_dir("perms");
+        let main_p = perm_root.join("worker/main.py");
+        fs::set_permissions(&main_p, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(validate_and_pin_worker_bundle(&perm_root, euid)
+            .unwrap_err()
+            .to_string()
+            .contains("write permission"));
+        fs::set_permissions(&main_p, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(perm_root.join("worker"), fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(validate_and_pin_worker_bundle(&perm_root, euid)
+            .unwrap_err()
+            .to_string()
+            .contains("write permission"));
+        fs::set_permissions(perm_root.join("worker"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&perm_root, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_and_pin_worker_bundle(&perm_root, euid)
+            .unwrap_err()
+            .to_string()
+            .contains("write permission"));
+        let _ = fs::remove_dir_all(&perm_root);
+
+        // 6. Untrusted ownership check
+        let mut fake_stat: libc::stat = unsafe { mem::zeroed() };
+        fake_stat.st_mode = libc::S_IFDIR | 0o755;
+        fake_stat.st_uid = euid.saturating_add(999);
+        assert!(
+            check_trusted_dir_stat(&fake_stat, euid, false, false, "/untrusted")
+                .unwrap_err()
+                .to_string()
+                .contains("Untrusted ownership")
+        );
+        assert!(
+            check_trusted_dir_stat(&fake_stat, euid, true, false, "/usr/lib/aurora-ai")
+                .unwrap_err()
+                .to_string()
+                .contains("expected 0 (root)")
+        );
+    }
+
+    #[test]
+    fn test_elf64_shared_object_validation_and_toctou_resistance() {
+        let euid = unsafe { libc::geteuid() };
+        let root = make_bundle_temp_dir("elf_toctou");
+        let seal_p = root.join("worker/aurora_seal.so");
+
+        // 1. Empty aurora_seal.so rejected
+        fs::write(&seal_p, b"").unwrap();
+        assert!(validate_and_pin_worker_bundle(&root, euid).is_err());
+
+        // 2. Truncated ELF header / truncated phdr rejected
+        let mut trunc = minimal_valid_elf64_so();
+        trunc.truncate(80); // smaller than phoff(64) + 56 = 120
+        fs::write(&seal_p, &trunc).unwrap();
+        assert!(validate_and_pin_worker_bundle(&root, euid)
+            .unwrap_err()
+            .to_string()
+            .contains("truncated"));
+
+        // 3. Malformed ELF magic rejected
+        let mut bad_magic = minimal_valid_elf64_so();
+        bad_magic[0] = b'X';
+        fs::write(&seal_p, &bad_magic).unwrap();
+        assert!(validate_and_pin_worker_bundle(&root, euid)
+            .unwrap_err()
+            .to_string()
+            .contains("magic"));
+
+        // 4. Wrong architecture (EM_AARCH64 = 183) and wrong e_type (ET_EXEC = 2) rejected
+        let mut wrong_arch = minimal_valid_elf64_so();
+        wrong_arch[18..20].copy_from_slice(&183u16.to_le_bytes());
+        fs::write(&seal_p, &wrong_arch).unwrap();
+        assert!(validate_and_pin_worker_bundle(&root, euid)
+            .unwrap_err()
+            .to_string()
+            .contains("EM_X86_64"));
+
+        let mut wrong_type = minimal_valid_elf64_so();
+        wrong_type[16..18].copy_from_slice(&2u16.to_le_bytes());
+        fs::write(&seal_p, &wrong_type).unwrap();
+        assert!(validate_and_pin_worker_bundle(&root, euid)
+            .unwrap_err()
+            .to_string()
+            .contains("ET_DYN"));
+
+        // 5. TOCTOU resistance: restore valid bundle, pin it, then swap worker dir or file
+        fs::write(&seal_p, minimal_valid_elf64_so()).unwrap();
+        let pinned = validate_and_pin_worker_bundle(&root, euid).unwrap();
+        assert!(repin_and_verify_in_mount_ns(&root, &pinned).is_ok());
+
+        // Swap a required file with a newly created file between pin and mount repin
+        let boot_p = root.join("worker/bootstrap.py");
+        fs::remove_file(&boot_p).unwrap();
+        fs::write(&boot_p, b"# replaced!\n").unwrap();
+        fs::set_permissions(&boot_p, fs::Permissions::from_mode(0o644)).unwrap();
+        let err_swap_file = repin_and_verify_in_mount_ns(&root, &pinned).unwrap_err();
+        assert!(
+            err_swap_file.to_string().contains("TOCTOU mismatch"),
+            "got: {err_swap_file}"
+        );
+
+        // Swap entire worker directory with a fresh directory
+        let old_worker = root.join("worker_old");
+        fs::rename(root.join("worker"), &old_worker).unwrap();
+        fs::create_dir(root.join("worker")).unwrap();
+        fs::set_permissions(root.join("worker"), fs::Permissions::from_mode(0o755)).unwrap();
+        let err_swap_dir = repin_and_verify_in_mount_ns(&root, &pinned).unwrap_err();
+        assert!(
+            err_swap_dir.to_string().contains("TOCTOU mismatch"),
+            "got: {err_swap_dir}"
+        );
+
+        drop(pinned);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_bundle_allowlist_rejects_unapproved_entries() {
+        let euid = unsafe { libc::geteuid() };
+
+        // Exact 5 approved files pass
+        let ok_root = make_bundle_temp_dir("allowlist-ok");
+        let pinned = validate_and_pin_worker_bundle(&ok_root, euid).unwrap();
+        drop(pinned);
+        let _ = fs::remove_dir_all(&ok_root);
+
+        // Any extra file, bytecode artifact, source file, test file, or directory is rejected
+        for extra in [
+            "test_worker.py",
+            "aurora_seal.c",
+            "Makefile",
+            "bootstrap.pyc",
+            "notes.txt",
+        ] {
+            let root = make_bundle_temp_dir("allowlist-extra-file");
+            let extra_p = root.join("worker").join(extra);
+            fs::write(&extra_p, b"unapproved\n").unwrap();
+            fs::set_permissions(&extra_p, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = validate_and_pin_worker_bundle(&root, euid).unwrap_err();
+            assert!(
+                err.to_string().contains("Unapproved entry"),
+                "Expected Unapproved entry for {extra}, got: {err}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        for extra_dir in ["__pycache__", "subdir"] {
+            let root = make_bundle_temp_dir("allowlist-extra-dir");
+            let d = root.join("worker").join(extra_dir);
+            fs::create_dir(&d).unwrap();
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+            let err = validate_and_pin_worker_bundle(&root, euid).unwrap_err();
+            assert!(
+                err.to_string().contains("Unapproved entry"),
+                "Expected Unapproved entry for {extra_dir}, got: {err}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // Unapproved symlink inside worker dir is rejected
+        let sym_root = make_bundle_temp_dir("allowlist-extra-sym");
+        symlink(
+            sym_root.join("worker/main.py"),
+            sym_root.join("worker/extra_link.py"),
+        )
+        .unwrap();
+        let err_sym = validate_and_pin_worker_bundle(&sym_root, euid).unwrap_err();
+        assert!(err_sym.to_string().contains("Unapproved entry"));
+        let _ = fs::remove_dir_all(&sym_root);
+    }
+
+    #[test]
+    fn test_open_file_nofollow_rejects_special_files_promptly() {
+        use std::os::unix::net::UnixListener;
+
+        let euid = unsafe { libc::geteuid() };
+
+        // 1. FIFO (must fail promptly without writer and without blocking)
+        let fifo_root = make_bundle_temp_dir("fifo");
+        let fifo_p = fifo_root.join("worker/protocol.py");
+        fs::remove_file(&fifo_p).unwrap();
+        let fifo_c = CString::new(fifo_p.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+        let err_fifo = validate_and_pin_worker_bundle(&fifo_root, euid).unwrap_err();
+        assert!(
+            err_fifo.to_string().contains("FIFO"),
+            "Expected FIFO rejection, got: {err_fifo}"
+        );
+        let _ = fs::remove_dir_all(&fifo_root);
+
+        // 2. Unix domain socket
+        let sock_root = make_bundle_temp_dir("sock");
+        let sock_p = sock_root.join("worker/protocol.py");
+        fs::remove_file(&sock_p).unwrap();
+        let _listener = UnixListener::bind(&sock_p).unwrap();
+        fs::set_permissions(&sock_p, fs::Permissions::from_mode(0o644)).unwrap();
+        let err_sock = validate_and_pin_worker_bundle(&sock_root, euid).unwrap_err();
+        assert!(
+            err_sock.to_string().contains("socket"),
+            "Expected socket rejection, got: {err_sock}"
+        );
+        drop(_listener);
+        let _ = fs::remove_dir_all(&sock_root);
+
+        // 3. Directory and Symlink via open_file_nofollow
+        let dir_root = make_bundle_temp_dir("dir-special");
+        let dir_p = dir_root.join("worker/main.py");
+        fs::remove_file(&dir_p).unwrap();
+        fs::create_dir(&dir_p).unwrap();
+        fs::set_permissions(&dir_p, fs::Permissions::from_mode(0o755)).unwrap();
+        let err_dir = validate_and_pin_worker_bundle(&dir_root, euid).unwrap_err();
+        assert!(
+            err_dir.to_string().contains("directory"),
+            "Expected directory rejection, got: {err_dir}"
+        );
+        let _ = fs::remove_dir_all(&dir_root);
+
+        let sym_root = make_bundle_temp_dir("sym-special");
+        let sym_p = sym_root.join("worker/main.py");
+        fs::remove_file(&sym_p).unwrap();
+        symlink(sym_root.join("worker/bootstrap.py"), &sym_p).unwrap();
+        let err_sym = validate_and_pin_worker_bundle(&sym_root, euid).unwrap_err();
+        assert!(
+            err_sym.to_string().contains("symlink"),
+            "Expected symlink rejection, got: {err_sym}"
+        );
+        let _ = fs::remove_dir_all(&sym_root);
+
+        // 4. Real character device (/dev/null) via O_PATH + fstat inspection
+        let dev_c = CString::new("/dev").unwrap();
+        let dev_fd = open_dir_nofollow(None, &dev_c, "/dev").unwrap();
+        let null_c = CString::new("null").unwrap();
+        let err_chr = open_file_nofollow(dev_fd.as_raw_fd(), &null_c, "/dev/null").unwrap_err();
+        assert!(
+            err_chr.to_string().contains("character device"),
+            "Expected character device rejection, got: {err_chr}"
+        );
+
+        // 5. Block device: test real /dev/loop0 if present (O_PATH succeeds even without read perms),
+        //    and always verify reject_if_not_regular_file on S_IFBLK.
+        if Path::new("/dev/loop0").exists() {
+            let loop_c = CString::new("loop0").unwrap();
+            let err_blk =
+                open_file_nofollow(dev_fd.as_raw_fd(), &loop_c, "/dev/loop0").unwrap_err();
+            assert!(
+                err_blk.to_string().contains("block device"),
+                "Expected block device rejection, got: {err_blk}"
+            );
+        }
+        for (mode, expected) in [
+            (libc::S_IFIFO | 0o644, "FIFO"),
+            (libc::S_IFSOCK | 0o644, "socket"),
+            (libc::S_IFCHR | 0o644, "character device"),
+            (libc::S_IFBLK | 0o644, "block device"),
+            (libc::S_IFDIR | 0o755, "directory"),
+            (libc::S_IFLNK | 0o777, "symlink"),
+        ] {
+            let mut st: libc::stat = unsafe { mem::zeroed() };
+            st.st_mode = mode;
+            let err = reject_if_not_regular_file(&st, "/synthetic").unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "Expected '{expected}', got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonical_production_bundle_enforces_root_ownership_vs_dev_staging() {
+        assert!(is_canonical_production_app_dir(Path::new(
+            "/usr/lib/aurora-ai"
+        )));
+        assert!(is_canonical_production_app_dir(Path::new(
+            "/usr/lib/aurora-ai/"
+        )));
+        assert!(!is_canonical_production_app_dir(Path::new(
+            "/tmp/dev-aurora-ai"
+        )));
+
+        let euid = unsafe { libc::geteuid() };
+        let dev_root = make_bundle_temp_dir("canon-ownership");
+        if euid != 0 {
+            // Development staging policy permits caller UID (`trusted_uid`)
+            let pinned = validate_and_pin_worker_bundle(&dev_root, euid).unwrap();
+            drop(pinned);
+
+            // Canonical production policy rejects sticky world-writable parents such as `/tmp`
+            let err_tmp =
+                validate_and_pin_worker_bundle_with_policy(&dev_root, euid, true).unwrap_err();
+            assert!(
+                err_tmp.to_string().contains("write permission"),
+                "Expected sticky parent rejection under canonical policy, got: {err_tmp}"
+            );
+
+            // Non-root directory under workspace is rejected strictly when require_root_owner = true
+            let manifest_meta = fs::metadata(env!("CARGO_MANIFEST_DIR")).unwrap();
+            if manifest_meta.uid() != 0 {
+                let err_ws = validate_and_pin_worker_bundle_with_policy(
+                    Path::new(env!("CARGO_MANIFEST_DIR")),
+                    euid,
+                    true,
+                )
+                .unwrap_err();
+                assert!(
+                    err_ws.to_string().contains("expected 0 (root)"),
+                    "Expected strict root ownership failure, got: {err_ws}"
+                );
+            }
+        }
+
+        // Verify directory, regular file, and sticky-parent checks for canonical vs dev policies
+        let mut nonroot_dir: libc::stat = unsafe { mem::zeroed() };
+        nonroot_dir.st_mode = libc::S_IFDIR | 0o755;
+        nonroot_dir.st_uid = 1000;
+        let err_dir =
+            check_trusted_dir_stat(&nonroot_dir, 1000, true, true, "/usr/lib/aurora-ai/worker")
+                .unwrap_err();
+        assert!(err_dir.to_string().contains("expected 0 (root)"));
+        assert!(
+            check_trusted_dir_stat(&nonroot_dir, 1000, false, false, "/tmp/dev/worker").is_ok()
+        );
+
+        let mut nonroot_file: libc::stat = unsafe { mem::zeroed() };
+        nonroot_file.st_mode = libc::S_IFREG | 0o644;
+        nonroot_file.st_uid = 1000;
+        nonroot_file.st_size = 64;
+        let err_file = check_trusted_file_stat(
+            &nonroot_file,
+            1000,
+            true,
+            "/usr/lib/aurora-ai/worker/bootstrap.py",
+        )
+        .unwrap_err();
+        assert!(err_file.to_string().contains("expected 0 (root)"));
+        assert!(check_trusted_file_stat(
+            &nonroot_file,
+            1000,
+            false,
+            "/tmp/dev/worker/bootstrap.py"
+        )
+        .is_ok());
+
+        let mut sticky_root_dir: libc::stat = unsafe { mem::zeroed() };
+        sticky_root_dir.st_mode = libc::S_IFDIR | libc::S_ISVTX | 0o1777;
+        sticky_root_dir.st_uid = 0;
+        // Canonical path forbids sticky world-writable parents; dev staging permits `/tmp`
+        assert!(check_trusted_dir_stat(&sticky_root_dir, 1000, true, true, "/usr/lib").is_err());
+        assert!(check_trusted_dir_stat(&sticky_root_dir, 1000, false, true, "/tmp").is_ok());
+
+        let _ = fs::remove_dir_all(&dev_root);
     }
 }
