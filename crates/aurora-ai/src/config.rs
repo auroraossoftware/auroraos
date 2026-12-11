@@ -98,7 +98,10 @@ pub struct SupervisorConfig {
     pub enable_signal_handling: bool,
     /// Operational sandbox enforcement mode (defaults to `SandboxMode::Strict`).
     pub sandbox_mode: SandboxMode,
-    /// Host parent directory containing `worker/` mounted read-only at `/app` in the sandbox.
+    /// Host application bundle parent directory containing `worker/` (`<app_dir>/worker` is
+    /// mounted read-only at `/app/worker` in production mode). When `None`, production mode
+    /// discovers candidates via `WorkerSupervisor::resolve_app_dir()`; when `Some`, the path
+    /// is authoritative and never falls back. Never falls back to `working_dir`.
     pub app_dir: Option<PathBuf>,
     /// Explicit override path for the `aurora-worker-launcher` binary.
     pub launcher_path: Option<PathBuf>,
@@ -216,10 +219,15 @@ impl SupervisorConfig {
         self
     }
 
-    /// Sets the host application directory mounted read-only at `/app` in the worker sandbox.
+    /// Sets an authoritative host application bundle directory containing `worker/`.
     pub fn with_app_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.app_dir = Some(dir.into());
         self
+    }
+
+    /// Returns `true` if an explicit application bundle directory was configured.
+    pub fn has_explicit_app_dir(&self) -> bool {
+        self.app_dir.is_some()
     }
 
     /// Sets an explicit path to the `aurora-worker-launcher` binary.
@@ -308,5 +316,25 @@ impl SupervisorConfig {
     #[doc(hidden)]
     pub fn set_test_legacy_worker_command(&mut self, cmd: Vec<String>) {
         self.test_spawner = Some(TestSpawnerConfig::LegacyUnconfinedCommand(cmd));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_app_dir_config_distinguishes_explicit_from_auto_discovery() {
+        let default_cfg = SupervisorConfig::default();
+        assert!(default_cfg.app_dir.is_none());
+        assert!(!default_cfg.has_explicit_app_dir());
+
+        let explicit_cfg = SupervisorConfig::default().with_app_dir("/opt/aurora/bundle");
+        assert_eq!(
+            explicit_cfg.app_dir.as_deref(),
+            Some(Path::new("/opt/aurora/bundle"))
+        );
+        assert!(explicit_cfg.has_explicit_app_dir());
     }
 }

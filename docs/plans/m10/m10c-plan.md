@@ -1,8 +1,8 @@
 # Milestone 10c Plan: Sandbox Implementation
 
 * **Plan Status:** Approved
-* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 In Progress (Gates 0–3 Complete; Gate 3 Formally Accepted 2026-12-11; Gate 4 Not Started — Entry Gate Eligible for Review)
-* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Within Phase 4, Gates 0–3 are complete and Gate 3 is formally accepted based on the 2026-12-11 descriptor lifecycle audit; Gate 4 (`crates/aurora-ai` supervisor integration and E2E tests) has **not** started and its entry gate is now eligible for review (pending separate authorization).
+* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 In Progress (Gates 0–3 & Gate 4a Complete and Accepted 2026-12-11; Gate 4b Not Started)
+* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Within Phase 4, Gates 0–3 are complete and Gate 3 is formally accepted (2026-12-11), and Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher preflight validation, and `--app-dir` CLI wiring) is formally accepted (2026-12-11 on baseline `8dfb809c47d9b6fb451561ed6ebffad8bd28c6a2` with Gate 4a working-tree changes). Gate 4b (`--mode production` launch, bidirectional FD 5 seal barrier, shared `handshake_timeout`, and `m10c_end_to_end_sandbox_tests.rs`) has **not** started.
 * **Date:** 2026-11-23
 * **Last Updated:** 2026-12-11
 * **Authoritative Architecture Context:**
@@ -535,7 +535,7 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 
 ## 6. Phase 4 — Python Bootstrap Integration
 
-* **Phase 4 Entry Status:** **In Progress (Gates 0–3 Complete; Gate 3 Accepted 2026-12-11; Gate 4 Not Started — Entry Gate Eligible for Review)** — Phases 1, 2, and 3 are Complete and Accepted (Phase 3 accepted 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Gate 0 (documentation), Gate 1 (`aurora_seal.c`, `Makefile`, `.gitignore`, isolated native tests), Gate 2 (`worker/bootstrap.py`, `worker/main.py`, `worker/test_bootstrap.py`), and Gate 3 (trusted launcher mode/FD contract & scoped `/app/worker` bundle) are complete; Gate 4 (`crates/aurora-ai` supervisor integration) has **not** started and its entry gate is eligible for review pending separate authorization.
+* **Phase 4 Entry Status:** **In Progress (Gates 0–3 & Gate 4a Complete and Accepted 2026-12-11; Gate 4b Not Started)** — Phases 1, 2, and 3 are Complete and Accepted (Phase 3 accepted 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Gate 0 (documentation), Gate 1 (`aurora_seal.c`, `Makefile`, `.gitignore`, isolated native tests), Gate 2 (`worker/bootstrap.py`, `worker/main.py`, `worker/test_bootstrap.py`), Gate 3 (trusted launcher mode/FD contract & scoped `/app/worker` bundle), and Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher executable validation, and `--app-dir` CLI wiring) are complete and accepted; Gate 4b (production launch switch, bidirectional FD 5 barrier, shared deadline, and E2E sandbox tests) has **not** started.
 
 ### 6.0 Gate 3 Formal Acceptance Record (11 December 2026)
 
@@ -559,7 +559,33 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
   - Optional strict rejection if `--strict` and `--permissive` boolean flags are both passed on one invocation.
   - Note that the launcher parent reaper proxy leaves caller-leaked FDs `>= 10` open until reaper exit (expecting `O_CLOEXEC` in supervisor), while the confined worker child purges all extraneous descriptors `>= 3`.
   - Root-owned `/usr/lib/aurora-ai` `uid == 0` enforcement was verified unprivileged against non-root `/workspaces` paths, `/tmp` sticky-parent rejection, and `check_trusted_dir_stat()`/`check_trusted_file_stat()` rather than root-level host OS packaging.
-* **Gate 4 Transition Status:** **Gate 4 has NOT started.** Gate 4 (`crates/aurora-ai` supervisor integration and E2E sandbox tests) is now **eligible for entry-gate review only** (implementation requires separate authorization).
+* **Gate 4 Transition Status:** Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher preflight validation, and `--app-dir` CLI wiring) was subsequently completed and formally accepted on **2026-12-11** (see Section 6.0a below). **Gate 4b has NOT started.**
+
+### 6.0a Gate 4a Formal Acceptance Record (11 December 2026)
+
+* **Status:** **ACCEPTED** (**M10c Phase 4 Gate 4a — Configuration, Application Bundle Resolution, and CLI Wiring**)
+* **Acceptance Date:** 2026-12-11 (December 11, 2026)
+* **Implementation Baseline:** `8dfb809c47d9b6fb451561ed6ebffad8bd28c6a2`, with the Gate 4a implementation changes (`crates/aurora-ai/src/config.rs`, `crates/aurora-ai/src/main.rs`, `crates/aurora-ai/src/supervisor.rs`) present in the working tree.
+* **Audit Basis:** Formally accepted based on the final independent, read-only Gate 4a review conducted on **December 11, 2026** (0 Critical, 0 High, 0 Medium defects).
+* **Accepted Functionality:**
+  - Explicit application-bundle path (`SupervisorConfig::app_dir`) is authoritative and fails closed without falling back when invalid.
+  - Deterministic automatic discovery order (`<exe_dir>/worker-bundle` $\to$ `<exe_dir parent>/worker-bundle` via `Path::parent()` $\to$ `/usr/lib/aurora-ai` $\to$ `SupervisorError::SandboxUnavailable`), failing closed on malformed higher-priority candidates.
+  - No production `SupervisorConfig::working_dir` fallback for `--app-dir`.
+  - Separate `LauncherProbe` path behaviour (uses explicitly configured `app_dir` only; `LegacyUnconfinedCommand` remains separate).
+  - Preliminary five-file layout validation (`validate_absolute_normalized_path()`, non-symlink directories, exact 5-file non-symlink regular-file allowlist) preserving the launcher's authoritative Gate 3 ownership/permission/ELF64 checks.
+  - Launcher executable preflight validation (`resolve_launcher_path()`: absolute/normalized, non-symlink regular file, execute bits + `access(X_OK)`).
+  - `--app-dir <PATH>` CLI configuration in `crates/aurora-ai/src/main.rs` (missing/empty value rejection, documented in CLI help, explicit configuration distinguishable from auto-discovery via `SupervisorConfig::has_explicit_app_dir()` and `AppDirSource`).
+* **Verification Evidence:**
+  - **`aurora-ai` Test Suite (`cargo test -p aurora-ai -- --test-threads=1`):** **224 passed, 0 failed, 2 ignored** (both ignored tests are pre-existing host-only VM tests `test_host_live_delegated_subtree_containment_and_cleanup` and `test_host_live_systemd_strict_scope_and_limits_enforcement`).
+  - **Clippy (`cargo clippy -p aurora-ai --all-targets -- -D warnings`):** passed (**0 warnings**).
+  - **Modified-File Formatting (`rustfmt --edition 2021 --check` on `config.rs`, `main.rs`, `supervisor.rs`):** passed.
+  - **`git diff --check`:** passed.
+* **Non-Blocking Follow-Up Hardening (Low / Informational Observations):**
+  - Trailing-slash symlink handling (POSIX `lstat` dereferences trailing `/`, though Gate 3's `traverse_and_pin_worker_dir()` still enforces `O_NOFOLLOW` component-wise).
+  - Effective-UID executable permission semantics (`libc::access(X_OK)` vs `faccessat(..., AT_EACCESS)` if `ruid != euid`).
+  - CLI diagnostic and test-coverage refinements (rejecting/diagnosing flag-like values such as `--app-dir --permissive`, plus explicit unit assertions for symlinked `worker/`, non-regular entries in `worker/`, and direct `WorkerSupervisor::resolve_app_dir()` wrapper checks).
+  - Documented last-value-wins duplicate `--app-dir` convention in `crates/aurora-ai/src/main.rs` (consistent with existing `aurora-ai` CLI flags; `aurora-worker-launcher` receives at most one `--app-dir`).
+* **Gate 4b Transition Status:** **Gate 4b has NOT started.** Production `--mode production` invocation, bidirectional `UnixStream::pair()` FD 5 seal barrier, Event 2c/3c verification, shared `handshake_timeout` deadline, and `crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs` remain unstarted pending separate authorization.
 
 ### 6.1 Objectives
 1. **Implement Isolated Python Interpreter Invocation & Canonical Bundle Deployment**:
@@ -693,8 +719,11 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
        v
 [Phase 4.3: Trusted Launcher Fixed FD/Mode Contract & Scoped Bundle] (Gate 3: Accepted 2026-12-11)
        |
-       v (Gate 4 Entry Gate Eligible for Review; Not Started)
-[Phase 4.4–4.5: Two-Phase FD 5 Supervisor Barrier & E2E Sandbox Tests] (Gate 4+: Not Started)
+       v
+[Phase 4.4a: Config, resolve_app_dir(), Launcher Validation & --app-dir CLI] (Gate 4a: Accepted 2026-12-11)
+       |
+       v (Gate 4b Not Started)
+[Phase 4.4b–4.5: --mode production, Bidirectional FD 5 Barrier & E2E Sandbox Tests] (Gate 4b+: Not Started)
        |
        v (Verification Gate: m10c_end_to_end_sandbox_tests pass & 25/25 Python tests pass)
 [Milestone 10c Complete -> Handover to M10d Adversarial Verification]

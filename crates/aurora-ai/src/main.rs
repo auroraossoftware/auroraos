@@ -18,24 +18,45 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Single-threaded daemon supervision model:
-    // Block SIGINT and SIGTERM immediately on the initial thread before any operations
-    // or potential runtime worker threads are created, ensuring the blocked mask is inherited.
-    unsafe {
-        let mut mask: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut mask);
-        libc::sigaddset(&mut mask, libc::SIGINT);
-        libc::sigaddset(&mut mask, libc::SIGTERM);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
-    }
+struct ParsedCli {
+    config: SupervisorConfig,
+    test_handshake_only: bool,
+    duration_secs: Option<u64>,
+    request_prompt: Option<String>,
+    caller_name: Option<String>,
+    unauthorized: bool,
+    anonymous: bool,
+}
 
-    let args: Vec<String> = std::env::args().collect();
-    println!("Starting aurora-ai core daemon (M5 vertical slice)...");
+enum CliAction {
+    Help,
+    Run(Box<ParsedCli>),
+}
 
+fn help_text() -> &'static str {
+    concat!(
+        "Usage: aurora-ai [OPTIONS]\n",
+        "Options:\n",
+        "  --request <PROMPT>       Execute an end-to-end request turn and print output\n",
+        "  --caller <NAME>          Set caller principal identity (default: 'desktop-user')\n",
+        "  --unauthorized           Simulate ungranted caller (policy denial test)\n",
+        "  --anonymous              Simulate unauthenticated anonymous caller\n",
+        "  --socket-path <PATH>     Custom private Unix domain socket path\n",
+        "  --app-dir <PATH>         Explicit application bundle root containing worker/\n",
+        "  --test-handshake-only    Perform startup handshake and exit\n",
+        "  --duration <SECS>        Run daemon supervision loop for N seconds\n",
+        "  --permissive             Explicitly opt into permissive mode (no cgroup containment)\n",
+        "  --help, -h               Show this help message\n",
+    )
+}
+
+fn print_help() {
+    print!("{}", help_text());
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction, SupervisorError> {
     let mut config = SupervisorConfig::default();
 
-    // Check for custom socket path or test flags
     let mut test_handshake_only = false;
     let mut duration_secs = None;
     let mut request_prompt = None;
@@ -53,6 +74,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     config = config.with_socket_path(PathBuf::from(&args[i + 1]));
                     i += 1;
                 }
+            }
+            "--app-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(SupervisorError::SandboxUnavailable(
+                        "--app-dir requires a path argument".to_string(),
+                    ));
+                };
+                if val.is_empty() {
+                    return Err(SupervisorError::SandboxUnavailable(
+                        "--app-dir requires a non-empty path argument".to_string(),
+                    ));
+                }
+                config = config.with_app_dir(PathBuf::from(val));
+                i += 1;
             }
             "--test-handshake-only" => {
                 test_handshake_only = true;
@@ -92,20 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "--help" | "-h" => {
-                println!("Usage: aurora-ai [OPTIONS]");
-                println!("Options:");
-                println!("  --request <PROMPT>       Execute an end-to-end request turn and print output");
-                println!("  --caller <NAME>          Set caller principal identity (default: 'desktop-user')");
-                println!(
-                    "  --unauthorized           Simulate ungranted caller (policy denial test)"
-                );
-                println!("  --anonymous              Simulate unauthenticated anonymous caller");
-                println!("  --socket-path <PATH>     Custom private Unix domain socket path");
-                println!("  --test-handshake-only    Perform startup handshake and exit");
-                println!("  --duration <SECS>        Run daemon supervision loop for N seconds");
-                println!("  --permissive             Explicitly opt into permissive mode (no cgroup containment)");
-                println!("  --help, -h               Show this help message");
-                return Ok(());
+                return Ok(CliAction::Help);
             }
             _ => {}
         }
@@ -115,16 +137,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref probe_path) = probe_harness {
         if !permissive_requested || probe_path.file_name() != Some(OsStr::new("aurora-dummy-probe"))
         {
-            return Err(Box::new(SupervisorError::SandboxUnavailable(
+            return Err(SupervisorError::SandboxUnavailable(
                 "--test-probe-harness requires --permissive and strictly targets aurora-dummy-probe"
                     .to_string(),
-            )));
+            ));
         }
         config = config.with_test_probe_harness(
             probe_path.clone(),
             vec!["phase3-harness".to_string(), "ready".to_string()],
         );
     }
+
+    Ok(CliAction::Run(Box::new(ParsedCli {
+        config,
+        test_handshake_only,
+        duration_secs,
+        request_prompt,
+        caller_name,
+        unauthorized,
+        anonymous,
+    })))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Single-threaded daemon supervision model:
+    // Block SIGINT and SIGTERM immediately on the initial thread before any operations
+    // or potential runtime worker threads are created, ensuring the blocked mask is inherited.
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGINT);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    println!("Starting aurora-ai core daemon (M5 vertical slice)...");
+
+    let ParsedCli {
+        config,
+        test_handshake_only,
+        duration_secs,
+        request_prompt,
+        caller_name,
+        unauthorized,
+        anonymous,
+    } = match parse_cli_args(&args)? {
+        CliAction::Help => {
+            print_help();
+            return Ok(());
+        }
+        CliAction::Run(parsed) => *parsed,
+    };
 
     println!("Socket path: {}", config.socket_path.display());
     let mut supervisor = WorkerSupervisor::new(config);
@@ -239,4 +303,98 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     supervisor.shutdown()?;
     println!("aurora-ai daemon stopped cleanly.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_cli_app_dir_wiring_and_distinction_from_auto_discovery() {
+        let auto = parse_cli_args(&args(&["aurora-ai", "--permissive"])).unwrap();
+        match auto {
+            CliAction::Run(parsed) => {
+                assert!(parsed.config.app_dir.is_none());
+                assert!(!parsed.config.has_explicit_app_dir());
+                assert_eq!(parsed.config.sandbox_mode, SandboxMode::Permissive);
+            }
+            CliAction::Help => panic!("unexpected Help action"),
+        }
+
+        let explicit = parse_cli_args(&args(&[
+            "aurora-ai",
+            "--app-dir",
+            "/opt/aurora/staged",
+            "--caller",
+            "alice",
+            "--request",
+            "status",
+            "--unauthorized",
+            "--duration",
+            "3",
+        ]))
+        .unwrap();
+        match explicit {
+            CliAction::Run(parsed) => {
+                assert_eq!(
+                    parsed.config.app_dir.as_deref(),
+                    Some(PathBuf::from("/opt/aurora/staged").as_path())
+                );
+                assert!(parsed.config.has_explicit_app_dir());
+                assert_eq!(parsed.caller_name.as_deref(), Some("alice"));
+                assert_eq!(parsed.request_prompt.as_deref(), Some("status"));
+                assert!(parsed.unauthorized);
+                assert_eq!(parsed.duration_secs, Some(3));
+            }
+            CliAction::Help => panic!("unexpected Help action"),
+        }
+    }
+
+    #[test]
+    fn test_cli_app_dir_missing_and_empty_errors_and_duplicate_convention() {
+        let missing = parse_cli_args(&args(&["aurora-ai", "--app-dir"]));
+        assert!(
+            matches!(missing, Err(SupervisorError::SandboxUnavailable(ref m)) if m.contains("--app-dir"))
+        );
+
+        let empty = parse_cli_args(&args(&["aurora-ai", "--app-dir", ""]));
+        assert!(
+            matches!(empty, Err(SupervisorError::SandboxUnavailable(ref m)) if m.contains("--app-dir"))
+        );
+
+        // Consistent with --socket-path / --caller / --request in aurora-ai CLI: last wins.
+        let dup = parse_cli_args(&args(&[
+            "aurora-ai",
+            "--app-dir",
+            "/first/path",
+            "--app-dir",
+            "/second/path",
+            "--socket-path",
+            "/tmp/first.sock",
+            "--socket-path",
+            "/tmp/second.sock",
+        ]))
+        .unwrap();
+        match dup {
+            CliAction::Run(parsed) => {
+                assert_eq!(
+                    parsed.config.app_dir.as_deref(),
+                    Some(PathBuf::from("/second/path").as_path())
+                );
+                assert_eq!(parsed.config.socket_path, PathBuf::from("/tmp/second.sock"));
+            }
+            CliAction::Help => panic!("unexpected Help action"),
+        }
+    }
+
+    #[test]
+    fn test_cli_help_documents_app_dir() {
+        assert!(help_text().contains("--app-dir <PATH>"));
+        let help = parse_cli_args(&args(&["aurora-ai", "--help"])).unwrap();
+        assert!(matches!(help, CliAction::Help));
+    }
 }

@@ -21,12 +21,17 @@ use aurora_protocol::{
     CapabilityResult, DaemonToWorkerMessage, Handshake, HandshakeResponse, HandshakeStatus,
     ProposeCapability, WorkerToDaemonMessage, CURRENT_PROTOCOL_VERSION,
 };
+use aurora_worker_launcher::rootfs::{CANONICAL_PRODUCTION_APP_DIR, REQUIRED_WORKER_BUNDLE_FILES};
 use aurora_worker_launcher::GATE_CONTINUE;
+use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::io::{BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -266,6 +271,290 @@ struct UnresolvedCgroupEntry {
     handle: CgroupHandle,
     populated: bool,
     last_error: String,
+}
+
+/// Provenance of a resolved worker application bundle directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppDirSource {
+    /// Explicitly configured by `SupervisorConfig::app_dir` or `--app-dir`.
+    Explicit,
+    /// Auto-discovered `<exe_dir>/worker-bundle`.
+    ExeSibling,
+    /// Auto-discovered `<exe_dir parent>/worker-bundle`.
+    ExeParent,
+    /// Canonical root-owned production bundle `/usr/lib/aurora-ai`.
+    CanonicalProduction,
+}
+
+fn validate_absolute_normalized_path(path: &Path, label: &str) -> Result<(), SupervisorError> {
+    if path.as_os_str().is_empty() {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} path must not be empty"
+        )));
+    }
+    if path.as_os_str().as_bytes().contains(&0) {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} path contains interior NUL: {}",
+            path.display()
+        )));
+    }
+    if !path.is_absolute() {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} path must be absolute: {}",
+            path.display()
+        )));
+    }
+    if path
+        .as_os_str()
+        .as_bytes()
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
+    {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} path must be normalized without '.' or '..' segments: {}",
+            path.display()
+        )));
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(SupervisorError::SandboxUnavailable(format!(
+                    "{label} path contains disallowed component: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} path cannot be '/'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_app_dir_layout(app_dir: &Path, label: &str) -> Result<(), SupervisorError> {
+    validate_absolute_normalized_path(app_dir, label)?;
+
+    let app_meta = std::fs::symlink_metadata(app_dir).map_err(|e| {
+        SupervisorError::SandboxUnavailable(format!(
+            "{label} {} is unavailable: {e}",
+            app_dir.display()
+        ))
+    })?;
+    if app_meta.file_type().is_symlink() || !app_meta.is_dir() {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} {} must be a non-symlink directory",
+            app_dir.display()
+        )));
+    }
+
+    let worker_dir = app_dir.join("worker");
+    let worker_meta = std::fs::symlink_metadata(&worker_dir).map_err(|e| {
+        SupervisorError::SandboxUnavailable(format!(
+            "{label} missing worker directory {}: {e}",
+            worker_dir.display()
+        ))
+    })?;
+    if worker_meta.file_type().is_symlink() || !worker_meta.is_dir() {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} worker path {} must be a non-symlink directory",
+            worker_dir.display()
+        )));
+    }
+
+    let entries = std::fs::read_dir(&worker_dir).map_err(|e| {
+        SupervisorError::SandboxUnavailable(format!(
+            "{label} cannot enumerate {}: {e}",
+            worker_dir.display()
+        ))
+    })?;
+
+    let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            SupervisorError::SandboxUnavailable(format!(
+                "{label} error reading {}: {e}",
+                worker_dir.display()
+            ))
+        })?;
+        let name_os = entry.file_name();
+        let Some(name_str) = name_os.to_str() else {
+            return Err(SupervisorError::SandboxUnavailable(format!(
+                "{label} contains non-UTF-8 entry in {}",
+                worker_dir.display()
+            )));
+        };
+        let Some(&approved) = REQUIRED_WORKER_BUNDLE_FILES
+            .iter()
+            .find(|&&req| req == name_str)
+        else {
+            return Err(SupervisorError::SandboxUnavailable(format!(
+                "{label} contains unapproved entry '{name_str}' in {}",
+                worker_dir.display()
+            )));
+        };
+        let ft = entry.file_type().map_err(|e| {
+            SupervisorError::SandboxUnavailable(format!(
+                "{label} cannot inspect {}/{name_str}: {e}",
+                worker_dir.display()
+            ))
+        })?;
+        if ft.is_symlink() || !ft.is_file() {
+            return Err(SupervisorError::SandboxUnavailable(format!(
+                "{label} bundle entry {}/{name_str} must be a regular non-symlink file",
+                worker_dir.display()
+            )));
+        }
+        seen.insert(approved);
+    }
+
+    for required in REQUIRED_WORKER_BUNDLE_FILES {
+        if !seen.contains(required) {
+            return Err(SupervisorError::SandboxUnavailable(format!(
+                "{label} missing required bundle artifact {}/{required}",
+                worker_dir.display()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_app_dir_from_bases(
+    explicit_app_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    canonical_dir: &Path,
+) -> Result<(PathBuf, AppDirSource), SupervisorError> {
+    if let Some(explicit) = explicit_app_dir {
+        validate_app_dir_layout(explicit, "explicit app_dir")?;
+        return Ok((explicit.to_path_buf(), AppDirSource::Explicit));
+    }
+
+    let mut candidates: Vec<(PathBuf, AppDirSource)> = Vec::new();
+    if let Some(exe) = current_exe {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push((exe_dir.join("worker-bundle"), AppDirSource::ExeSibling));
+            if let Some(exe_parent) = exe_dir.parent() {
+                candidates.push((exe_parent.join("worker-bundle"), AppDirSource::ExeParent));
+            }
+        }
+    }
+    candidates.push((
+        canonical_dir.to_path_buf(),
+        AppDirSource::CanonicalProduction,
+    ));
+
+    for (candidate, source) in candidates {
+        validate_absolute_normalized_path(&candidate, "candidate app_dir")?;
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(SupervisorError::SandboxUnavailable(format!(
+                    "failed inspecting candidate app_dir {} ({source:?}): {e}",
+                    candidate.display()
+                )));
+            }
+            Ok(_) => {
+                validate_app_dir_layout(&candidate, "discovered app_dir")?;
+                return Ok((candidate, source));
+            }
+        }
+    }
+
+    Err(SupervisorError::SandboxUnavailable(format!(
+        "no valid aurora-ai worker bundle found (checked <exe_dir>/worker-bundle, <exe_dir_parent>/worker-bundle, and {})",
+        canonical_dir.display()
+    )))
+}
+
+fn validate_launcher_executable(path: &Path, label: &str) -> Result<(), SupervisorError> {
+    validate_absolute_normalized_path(path, label)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        SupervisorError::SandboxUnavailable(format!(
+            "{label} {} is unavailable: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} {} must not be a symlink",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} {} is not a regular file",
+            path.display()
+        )));
+    }
+    if (meta.mode() & 0o111) == 0 {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} {} is not executable (mode {:o})",
+            path.display(),
+            meta.mode() & 0o7777
+        )));
+    }
+    let path_c = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        SupervisorError::SandboxUnavailable(format!(
+            "{label} {} contains interior NUL",
+            path.display()
+        ))
+    })?;
+    if unsafe { libc::access(path_c.as_ptr(), libc::X_OK) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{label} {} is not executable by current user: {err}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_launcher_path_from_bases(
+    explicit_launcher_path: Option<&Path>,
+    current_exe: Option<&Path>,
+    system_path: &Path,
+) -> Result<PathBuf, SupervisorError> {
+    if let Some(explicit) = explicit_launcher_path {
+        validate_launcher_executable(explicit, "configured launcher_path")?;
+        return Ok(explicit.to_path_buf());
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(exe) = current_exe {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("aurora-worker-launcher"));
+            if let Some(exe_parent) = exe_dir.parent() {
+                candidates.push(exe_parent.join("aurora-worker-launcher"));
+            }
+        }
+    }
+    candidates.push(system_path.to_path_buf());
+
+    for candidate in candidates {
+        validate_absolute_normalized_path(&candidate, "candidate launcher_path")?;
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(SupervisorError::SandboxUnavailable(format!(
+                    "failed inspecting launcher candidate {}: {e}",
+                    candidate.display()
+                )));
+            }
+            Ok(_) => {
+                validate_launcher_executable(&candidate, "discovered launcher_path")?;
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(SupervisorError::SandboxUnavailable(
+        "aurora-worker-launcher executable not found".to_string(),
+    ))
 }
 
 /// Manages the lifecycle of an AI worker child process and its private IPC channel.
@@ -642,41 +931,41 @@ impl WorkerSupervisor {
     }
 
     /// Resolves `aurora-worker-launcher` from explicit config, adjacent to `current_exe()`,
-    /// or `/usr/libexec/aurora-worker-launcher`.
-    fn resolve_launcher_path(&self) -> Result<PathBuf, SupervisorError> {
-        if let Some(ref p) = self.config.launcher_path {
-            if p.exists() {
-                return Ok(p.clone());
-            }
-            return Err(SupervisorError::SandboxUnavailable(format!(
-                "configured launcher_path does not exist: {}",
-                p.display()
-            )));
-        }
+    /// its parent directory, or `/usr/libexec/aurora-worker-launcher`.
+    ///
+    /// Rejects missing paths, symlinks, non-regular files, and non-executable files.
+    pub fn resolve_launcher_path(&self) -> Result<PathBuf, SupervisorError> {
+        let curr = std::env::current_exe().ok();
+        resolve_launcher_path_from_bases(
+            self.config.launcher_path.as_deref(),
+            curr.as_deref(),
+            Path::new("/usr/libexec/aurora-worker-launcher"),
+        )
+    }
 
-        if let Ok(curr) = std::env::current_exe() {
-            if let Some(dir) = curr.parent() {
-                let candidate = dir.join("aurora-worker-launcher");
-                if candidate.exists() {
-                    return Ok(candidate);
-                }
-                if let Some(parent) = dir.parent() {
-                    let up_candidate = parent.join("aurora-worker-launcher");
-                    if up_candidate.exists() {
-                        return Ok(up_candidate);
-                    }
-                }
-            }
-        }
+    /// Resolves the worker application bundle root along with its provenance (`Explicit` vs
+    /// auto-discovered), enforcing strict non-fallback for invalid explicit or higher-priority
+    /// candidates.
+    pub fn resolve_app_dir_with_source(&self) -> Result<(PathBuf, AppDirSource), SupervisorError> {
+        let curr = std::env::current_exe().ok();
+        resolve_app_dir_from_bases(
+            self.config.app_dir.as_deref(),
+            curr.as_deref(),
+            Path::new(CANONICAL_PRODUCTION_APP_DIR),
+        )
+    }
 
-        let system_path = Path::new("/usr/libexec/aurora-worker-launcher");
-        if system_path.exists() {
-            return Ok(system_path.to_path_buf());
-        }
+    /// Resolves the worker application bundle root according to the Gate 4a priority policy.
+    pub fn resolve_app_dir(&self) -> Result<PathBuf, SupervisorError> {
+        self.resolve_app_dir_with_source().map(|(p, _)| p)
+    }
 
-        Err(SupervisorError::SandboxUnavailable(
-            "aurora-worker-launcher executable not found".to_string(),
-        ))
+    /// Returns the `--app-dir` argument for launcher invocation in Gate 4a.
+    ///
+    /// `LauncherProbe` and pre-Gate-4b launcher invocations pass only an explicitly configured
+    /// `SupervisorConfig::app_dir`, never falling back to `SupervisorConfig::working_dir`.
+    fn launcher_app_dir_arg(&self) -> Option<&Path> {
+        self.config.app_dir.as_deref()
     }
 
     /// Spawns and handshakes according to configured mode and approved boundaries.
@@ -844,12 +1133,7 @@ impl WorkerSupervisor {
         cmd.arg("--cgroup-gate-fd").arg("4");
         cmd.arg("--boot-ack-fd").arg("5");
 
-        let resolved_app_dir = self
-            .config
-            .app_dir
-            .clone()
-            .or_else(|| self.config.working_dir.clone());
-        if let Some(ref app_dir) = resolved_app_dir {
+        if let Some(app_dir) = self.launcher_app_dir_arg() {
             cmd.arg("--app-dir").arg(app_dir);
         }
 
@@ -2590,5 +2874,380 @@ mod tests {
         sup.shutdown().unwrap();
         drop(mock2);
         drop(mock1);
+    }
+
+    fn make_gate4a_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-gate4a-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn create_valid_five_file_bundle(app_dir: &Path) {
+        let worker_dir = app_dir.join("worker");
+        fs::create_dir_all(&worker_dir).unwrap();
+        for name in REQUIRED_WORKER_BUNDLE_FILES {
+            fs::write(worker_dir.join(name), b"stub").unwrap();
+        }
+    }
+
+    fn create_executable_file(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn test_resolve_app_dir_explicit_valid_and_invalid_without_fallback() {
+        let root = make_gate4a_temp_dir("app-explicit");
+        let exe_path = root.join("bin").join("aurora-ai");
+        fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+        let fallback_sibling = root.join("bin").join("worker-bundle");
+        let fallback_canonical = root.join("canonical");
+        create_valid_five_file_bundle(&fallback_sibling);
+        create_valid_five_file_bundle(&fallback_canonical);
+
+        // 1. Explicit valid app directory
+        let explicit_valid = root.join("explicit-valid");
+        create_valid_five_file_bundle(&explicit_valid);
+        let (resolved, source) =
+            resolve_app_dir_from_bases(Some(&explicit_valid), Some(&exe_path), &fallback_canonical)
+                .unwrap();
+        assert_eq!(resolved, explicit_valid);
+        assert_eq!(source, AppDirSource::Explicit);
+
+        // 2. Explicit missing directory -> must NOT fall back
+        let missing = root.join("does-not-exist");
+        assert!(matches!(
+            resolve_app_dir_from_bases(Some(&missing), Some(&exe_path), &fallback_canonical),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        // 3. Explicit relative & unnormalized paths -> must fail without fallback
+        for bad_path in [
+            Path::new("relative-bundle"),
+            Path::new("./relative-bundle"),
+            &root.join("explicit-valid/../explicit-valid"),
+            &root.join("explicit-valid/./"),
+        ] {
+            assert!(
+                matches!(
+                    resolve_app_dir_from_bases(
+                        Some(bad_path),
+                        Some(&exe_path),
+                        &fallback_canonical
+                    ),
+                    Err(SupervisorError::SandboxUnavailable(_))
+                ),
+                "Expected rejection for {}",
+                bad_path.display()
+            );
+        }
+
+        // 4. Explicit symlinked app_dir -> must NOT silently canonicalize
+        let symlink_app = root.join("symlink-app");
+        std::os::unix::fs::symlink(&explicit_valid, &symlink_app).unwrap();
+        assert!(matches!(
+            resolve_app_dir_from_bases(Some(&symlink_app), Some(&exe_path), &fallback_canonical),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        // 5. Explicit malformed layouts -> must NOT fall back
+        // 5a. Missing worker/
+        let no_worker = root.join("no-worker");
+        fs::create_dir_all(&no_worker).unwrap();
+        assert!(matches!(
+            resolve_app_dir_from_bases(Some(&no_worker), Some(&exe_path), &fallback_canonical),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        // 5b. Missing one of the 5 required files
+        let missing_seal = root.join("missing-seal");
+        create_valid_five_file_bundle(&missing_seal);
+        fs::remove_file(missing_seal.join("worker").join("aurora_seal.so")).unwrap();
+        assert!(matches!(
+            resolve_app_dir_from_bases(Some(&missing_seal), Some(&exe_path), &fallback_canonical),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        // 5c. Extra unapproved file (e.g. test_worker.py)
+        let extra_file = root.join("extra-file");
+        create_valid_five_file_bundle(&extra_file);
+        fs::write(extra_file.join("worker").join("test_worker.py"), b"test").unwrap();
+        assert!(matches!(
+            resolve_app_dir_from_bases(Some(&extra_file), Some(&exe_path), &fallback_canonical),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        // 5d. Symlinked bundle artifact inside worker/
+        let symlink_artifact = root.join("symlink-artifact");
+        create_valid_five_file_bundle(&symlink_artifact);
+        let seal_path = symlink_artifact.join("worker").join("aurora_seal.so");
+        fs::remove_file(&seal_path).unwrap();
+        std::os::unix::fs::symlink(
+            explicit_valid.join("worker").join("aurora_seal.so"),
+            &seal_path,
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_app_dir_from_bases(
+                Some(&symlink_artifact),
+                Some(&exe_path),
+                &fallback_canonical
+            ),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_resolve_app_dir_candidate_priority_canonical_fallback_and_no_working_dir() {
+        assert_eq!(CANONICAL_PRODUCTION_APP_DIR, "/usr/lib/aurora-ai");
+
+        let root = make_gate4a_temp_dir("app-priority");
+        let exe_dir = root.join("target").join("debug");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let exe_path = exe_dir.join("aurora-ai");
+
+        let sibling_bundle = exe_dir.join("worker-bundle");
+        let parent_bundle = root.join("target").join("worker-bundle");
+        let canonical_bundle = root.join("usr_lib_aurora_ai");
+
+        // All 3 present -> ExeSibling wins
+        create_valid_five_file_bundle(&sibling_bundle);
+        create_valid_five_file_bundle(&parent_bundle);
+        create_valid_five_file_bundle(&canonical_bundle);
+        let (p1, s1) =
+            resolve_app_dir_from_bases(None, Some(&exe_path), &canonical_bundle).unwrap();
+        assert_eq!(p1, sibling_bundle);
+        assert_eq!(s1, AppDirSource::ExeSibling);
+
+        // Remove sibling -> ExeParent wins (and uses Path::parent(), no literal '..')
+        fs::remove_dir_all(&sibling_bundle).unwrap();
+        let (p2, s2) =
+            resolve_app_dir_from_bases(None, Some(&exe_path), &canonical_bundle).unwrap();
+        assert_eq!(p2, parent_bundle);
+        assert_eq!(s2, AppDirSource::ExeParent);
+        assert!(!p2.to_string_lossy().contains(".."));
+
+        // Remove parent -> CanonicalProduction wins
+        fs::remove_dir_all(&parent_bundle).unwrap();
+        let (p3, s3) =
+            resolve_app_dir_from_bases(None, Some(&exe_path), &canonical_bundle).unwrap();
+        assert_eq!(p3, canonical_bundle);
+        assert_eq!(s3, AppDirSource::CanonicalProduction);
+
+        // Remove canonical -> Missing candidates fail with SandboxUnavailable
+        fs::remove_dir_all(&canonical_bundle).unwrap();
+        assert!(matches!(
+            resolve_app_dir_from_bases(None, Some(&exe_path), &canonical_bundle),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        // Invalid higher-priority candidate must FAIL CLOSED without falling back to parent/canonical
+        create_valid_five_file_bundle(&parent_bundle);
+        create_valid_five_file_bundle(&canonical_bundle);
+        create_valid_five_file_bundle(&sibling_bundle);
+        fs::remove_file(sibling_bundle.join("worker").join("protocol.py")).unwrap();
+        assert!(matches!(
+            resolve_app_dir_from_bases(None, Some(&exe_path), &canonical_bundle),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        // Broken symlink as higher-priority candidate must also fail closed
+        fs::remove_dir_all(&sibling_bundle).unwrap();
+        std::os::unix::fs::symlink(root.join("nonexistent-target"), &sibling_bundle).unwrap();
+        assert!(matches!(
+            resolve_app_dir_from_bases(None, Some(&exe_path), &canonical_bundle),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+        let _ = fs::remove_file(&sibling_bundle);
+
+        // working_dir is NEVER used as --app-dir in production or resolve_app_dir()
+        let wd_bundle = root.join("working-dir-bundle");
+        create_valid_five_file_bundle(&wd_bundle);
+        let cfg = SupervisorConfig::default()
+            .with_working_dir(&wd_bundle)
+            .with_signal_handling(false);
+        let sup = WorkerSupervisor::new(cfg);
+        assert!(sup.launcher_app_dir_arg().is_none());
+        if let Ok((resolved, source)) = sup.resolve_app_dir_with_source() {
+            assert_ne!(resolved, wd_bundle);
+            assert_ne!(source, AppDirSource::Explicit);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_launcher_probe_uses_explicit_app_dir_only_and_legacy_stays_separate() {
+        let root = make_gate4a_temp_dir("probe-app-dir");
+        let wd = root.join("repo-working-dir");
+        let explicit_probe_app = root.join("probe-app");
+        fs::create_dir_all(&wd).unwrap();
+        fs::create_dir_all(&explicit_probe_app).unwrap();
+
+        let probe_without_app = SupervisorConfig::default()
+            .with_sandbox_mode(SandboxMode::Permissive)
+            .with_working_dir(&wd)
+            .with_test_probe_harness(
+                PathBuf::from("/tmp/aurora-dummy-probe"),
+                vec!["phase3-harness".into(), "ready".into()],
+            )
+            .with_signal_handling(false);
+        let sup_no_app = WorkerSupervisor::new(probe_without_app);
+        assert!(
+            sup_no_app.launcher_app_dir_arg().is_none(),
+            "LauncherProbe must not fall back to working_dir for --app-dir"
+        );
+
+        let probe_with_app = SupervisorConfig::default()
+            .with_sandbox_mode(SandboxMode::Permissive)
+            .with_working_dir(&wd)
+            .with_app_dir(&explicit_probe_app)
+            .with_test_probe_harness(
+                PathBuf::from("/tmp/aurora-dummy-probe"),
+                vec!["phase3-harness".into(), "ready".into()],
+            )
+            .with_signal_handling(false);
+        let sup_with_app = WorkerSupervisor::new(probe_with_app);
+        assert_eq!(
+            sup_with_app.launcher_app_dir_arg(),
+            Some(explicit_probe_app.as_path())
+        );
+
+        // Legacy unconfined command stays separate and refused in Strict mode
+        let legacy_strict = SupervisorConfig::default()
+            .with_sandbox_mode(SandboxMode::Strict)
+            .with_test_legacy_worker_command(vec!["/bin/true".into()])
+            .with_signal_handling(false);
+        let mut sup_legacy = WorkerSupervisor::new(legacy_strict);
+        assert!(matches!(
+            sup_legacy.start(),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_resolve_launcher_path_validation_and_symlink_rejection() {
+        let root = make_gate4a_temp_dir("launcher-path");
+        let exe_dir = root.join("bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let exe_path = exe_dir.join("aurora-ai");
+
+        let valid_bin = root.join("real-launcher");
+        create_executable_file(&valid_bin, 0o755);
+
+        // 1. Explicit valid executable regular file
+        assert_eq!(
+            resolve_launcher_path_from_bases(
+                Some(&valid_bin),
+                Some(&exe_path),
+                &root.join("sys-launcher")
+            )
+            .unwrap(),
+            valid_bin
+        );
+
+        // 2. Explicit missing, relative, non-regular (dir), non-executable, and symlinked
+        assert!(matches!(
+            resolve_launcher_path_from_bases(
+                Some(&root.join("missing-launcher")),
+                Some(&exe_path),
+                &valid_bin
+            ),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+        assert!(matches!(
+            resolve_launcher_path_from_bases(
+                Some(Path::new("aurora-worker-launcher")),
+                Some(&exe_path),
+                &valid_bin
+            ),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        let dir_as_launcher = root.join("dir-launcher");
+        fs::create_dir_all(&dir_as_launcher).unwrap();
+        assert!(matches!(
+            resolve_launcher_path_from_bases(Some(&dir_as_launcher), Some(&exe_path), &valid_bin),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        let non_exec = root.join("non-exec-launcher");
+        create_executable_file(&non_exec, 0o644);
+        assert!(matches!(
+            resolve_launcher_path_from_bases(Some(&non_exec), Some(&exe_path), &valid_bin),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        let symlink_launcher = root.join("symlink-launcher");
+        std::os::unix::fs::symlink(&valid_bin, &symlink_launcher).unwrap();
+        assert!(matches!(
+            resolve_launcher_path_from_bases(Some(&symlink_launcher), Some(&exe_path), &valid_bin),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        // 3. Discovered priority order & invalid higher-priority rejection without fallback
+        let sib_launcher = exe_dir.join("aurora-worker-launcher");
+        let parent_launcher = root.join("aurora-worker-launcher");
+        let sys_launcher = root.join("usr_libexec_launcher");
+        create_executable_file(&sib_launcher, 0o755);
+        create_executable_file(&parent_launcher, 0o755);
+        create_executable_file(&sys_launcher, 0o755);
+
+        assert_eq!(
+            resolve_launcher_path_from_bases(None, Some(&exe_path), &sys_launcher).unwrap(),
+            sib_launcher
+        );
+
+        fs::remove_file(&sib_launcher).unwrap();
+        assert_eq!(
+            resolve_launcher_path_from_bases(None, Some(&exe_path), &sys_launcher).unwrap(),
+            parent_launcher
+        );
+
+        fs::remove_file(&parent_launcher).unwrap();
+        assert_eq!(
+            resolve_launcher_path_from_bases(None, Some(&exe_path), &sys_launcher).unwrap(),
+            sys_launcher
+        );
+
+        // Symlinked higher-priority candidate must fail closed without falling back to sys_launcher
+        std::os::unix::fs::symlink(&valid_bin, &sib_launcher).unwrap();
+        assert!(matches!(
+            resolve_launcher_path_from_bases(None, Some(&exe_path), &sys_launcher),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+        fs::remove_file(&sib_launcher).unwrap();
+
+        // Non-executable higher-priority candidate must fail closed without falling back
+        create_executable_file(&sib_launcher, 0o644);
+        assert!(matches!(
+            resolve_launcher_path_from_bases(None, Some(&exe_path), &sys_launcher),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+        fs::remove_file(&sib_launcher).unwrap();
+
+        // Missing all candidates
+        fs::remove_file(&sys_launcher).unwrap();
+        assert!(matches!(
+            resolve_launcher_path_from_bases(None, Some(&exe_path), &sys_launcher),
+            Err(SupervisorError::SandboxUnavailable(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

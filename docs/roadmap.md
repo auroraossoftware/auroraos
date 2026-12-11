@@ -2,7 +2,7 @@
 
 * **Status:** Living Document
 * **Authoritative Architecture Context:** [ADR-001](decisions/0001-core-daemon-and-worker-runtime-architecture.md), [ADR-002](decisions/0002-capability-and-permission-architecture.md), and [Vertical Slice Prototype Design](vertical-slice-prototype-design.md)
-* **Current Progress:** Milestones 1–9 Complete; Milestone 10 in Progress (M10a, M10b, and M10c Phases 1–3 Complete; M10c Phase 4 Gates 0–3 Complete / Gate 3 Accepted 2026-12-11, Gate 4 Not Started; M10d Remaining)
+* **Current Progress:** Milestones 1–9 Complete; Milestone 10 in Progress (M10a, M10b, and M10c Phases 1–3 Complete; M10c Phase 4 Gates 0–3 & Gate 4a Complete / Accepted 2026-12-11, Gate 4b Not Started; M10d Remaining)
 
 ---
 
@@ -31,7 +31,7 @@ The milestones documented below track prototype implementation progress against 
 | **M7** | Security, Rejection & Fault Containment Tests | **Complete** (Reconciled Prototype Scope) | Adversarial test harness, non-destructive socket pre-checking, fail-closed invalidation, and documented threat-model boundaries. |
 | **M8** | System Audit & Performance Baselines | **Complete** | End-to-end audit, performance baselines, proposal flood protection, and proposed ADR-003. |
 | **M9** | Reliable IPC & Worker Lifecycle Management | **Complete** | Anonymous socketpair IPC, low-descriptor safety, lazy recovery with bounded restarts, PR_SET_PDEATHSIG child containment, orderly shutdown ladder. |
-| **M10** | Operating-System-Enforced Worker Sandboxing | **In Progress** (M10a, M10b, M10c Phases 1–3 Complete; Phase 4 Gates 0–3 Complete / Gate 3 Accepted) | Process confinement: pre-exec isolation, Landlock filesystem controls, Seccomp-BPF, cgroups v2, network disconnection. |
+| **M10** | Operating-System-Enforced Worker Sandboxing | **In Progress** (M10a, M10b, M10c Phases 1–3 Complete; Phase 4 Gates 0–3 & Gate 4a Accepted) | Process confinement: pre-exec isolation, Landlock filesystem controls, Seccomp-BPF, cgroups v2, network disconnection. |
 
 ---
 
@@ -532,7 +532,7 @@ The milestones documented below track prototype implementation progress against 
 
 ## 5. Milestone 10: Operating-System-Enforced Worker Sandboxing & Security Boundaries
 
-* **Status:** In Progress (Sub-milestones M10a and M10b Complete; M10c Phases 1–3 Complete, Phase 4 Gates 0–3 Complete / Gate 3 Accepted 2026-12-11, Gate 4 Not Started; M10d Planned)
+* **Status:** In Progress (Sub-milestones M10a and M10b Complete; M10c Phases 1–3 Complete, Phase 4 Gates 0–3 & Gate 4a Complete / Accepted 2026-12-11, Gate 4b Not Started; M10d Planned)
 * **Objective:** "If the Python AI worker is completely compromised, it must not gain unrestricted access to the host system. It must operate within an explicitly defined, operating-system-enforced security boundary."
 * **Execution Strategy:** Divided into four strictly sequential sub-milestones:
 
@@ -597,9 +597,9 @@ The milestones documented below track prototype implementation progress against 
 ---
 
 ### Sub-milestone M10c: Sandbox Implementation
-* **Status:** In Progress (Phases 1–3 Complete & Accepted; Phase 4 In Progress — Gates 0–3 Complete, Gate 3 Formally Accepted 2026-12-11, Gate 4 Not Started / Entry Gate Eligible for Review)
+* **Status:** In Progress (Phases 1–3 Complete & Accepted; Phase 4 In Progress — Gates 0–3 & Gate 4a Complete and Formally Accepted 2026-12-11, Gate 4b Not Started)
 * **Purpose:** Implement the sandbox launcher, supervisor integration, procfs verification, and runtime isolation controls without regressing existing M1–M9 vertical slice capabilities or IPC contracts.
-* **Completed Deliverables (Phases 1–3 & Phase 4 Gates 0–3):**
+* **Completed Deliverables (Phases 1–3 & Phase 4 Gates 0–3, 4a):**
   * **Phase 1:** Native Rust launcher (`crates/aurora-worker-launcher`) implementing rootless namespaces (`CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWNS`, `CLONE_NEWPID`), UID/GID mapping, `pivot_root` minimal rootfs with `procfs` `subset=pid`, 5-set capability purge, `NoNewPrivs`, pre-exec `PR_SET_DUMPABLE(0)`, two-way `pdeath` sync, and `SIGTERM`-forwarding proxy reaper (`tests/launcher_isolation_tests.rs`).
   * **Phase 2:** Version-aware Landlock (ABI v4 baseline with v5/v6/v8 probing), MDWE (`PR_SET_MDWE`), and Seccomp-BPF Stage 1 syscall filtering (`tests/landlock_seccomp_tests.rs`).
   * **Phase 3 (Accepted / Complete — 2026-12-07 @ `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`):** `WorkerSupervisor` launcher integration, `--sandbox-root` lifecycle, cgroup startup gate (FD 4), atomic binary FD 3 sync frames + `pidfd`/procfs identity verification, bounded stderr drain thread, and `CgroupManager` (`zbus` `systemd >= 253` transient scopes + delegated cgroup v2 subtrees) with `Strict` default and `--permissive` fallback (`tests/phase3_sync_protocol_tests.rs`, `tests/supervisor_sandbox_lifecycle_tests.rs`). Verified by workspace suite (`299 passed, 0 failed, 2 ignored`), Clippy (zero warnings), formatting checks, `git diff --check`, and individual CloudLab live host acceptance runs of `test_host_live_systemd_strict_scope_and_limits_enforcement` (`1 passed, 0 failed, 0 ignored`, exit `0`, `~/aurora-m10c-logs/systemd-live-20261207-092847.log`) and `test_host_live_delegated_subtree_containment_and_cleanup` (`1 passed, 0 failed, 0 ignored`, exit `0`, `~/aurora-m10c-logs/delegated-live-20261207-093620.log`).
@@ -607,8 +607,11 @@ The milestones documented below track prototype implementation progress against 
   * **Phase 4 Gate 3 — Trusted Launcher and Application Bundle (Formally ACCEPTED — 2026-12-11):** Accepted based on the final independent, read-only descriptor lifecycle audit dated 11 December 2026 (`0` Critical/High/Medium defects). Verified: fixed FD 3, FD 4, and FD 5 contracts (including reserved FD 4 in `--permissive`, `--gate-ready-fd >= 10`, pre-launch open-FD checks, and duplicate singleton rejection); parent-death protocol across FDs 6–9; rootfs and pre-exec descriptor purge ordering (`purge_fds_except(10, preserve_fds)` -> `arm_and_handshake()` -> `purge_fds_except(3, preserve_fds)`); exact 5-file worker bundle allowlist (`__init__.py`, `bootstrap.py`, `aurora_seal.so`, `main.py`, `protocol.py`); nonblocking `O_PATH | O_NOFOLLOW` + `fstat` + `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` special-file and identity validation + `pread` ELF64 verification; canonical `/usr/lib/aurora-ai/worker` root ownership vs. explicitly staged dev bundle trust boundaries; and fail-closed failure/readiness boundaries (`tests/gate3_bundle_rootfs_tests.rs`).
     - *Verification Evidence:* `cargo test -p aurora-worker-launcher` (`91 passed, 0 failed, 0 ignored`), `make -C worker test` (`51 passed, 0 failed, 1 skipped` due to container already enforcing `PR_GET_NO_NEW_PRIVS == 1`), `cargo clippy -p aurora-worker-launcher --all-targets -- -D warnings` (0 warnings), `rustfmt --check`, and `git diff --check` passed.
     - *Non-Blocking Follow-Up Hardening (Low / Informational):* isolated single-FD closed-descriptor E2E subtests (`0`, `2`, `3`, strict `4`, `5` individually) plus an E2E `--permissive` binary launch omitting `--cgroup-gate-fd`; optional strict rejection of combined `--strict`/`--permissive` toggles; note that the launcher reaper parent preserves caller-leaked FDs `>= 10` until exit while the worker child purges them; and unprivileged canonical `uid == 0` checks verified via non-root paths, `/tmp` refusal, and direct stat helper checks.
-* **Remaining Deliverables (Phase 4 Gate 4+ — Not Started; Entry Gate Eligible for Review Only):**
-  * **Gate 4 (Not Started — Entry Gate Eligible for Review):** `WorkerSupervisor` bidirectional FD 5 seal barrier integration, `resolve_app_dir()`, `--mode production` invocation (`crates/aurora-ai`), and end-to-end sandboxed Python worker verification (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs`). Requires separate authorization before implementation.
+  * **Phase 4 Gate 4a — Configuration, Application Bundle Resolution, and CLI Wiring (Formally ACCEPTED — 2026-12-11):** Accepted based on the final independent, read-only review dated December 11, 2026 (`0` Critical/High/Medium defects) against implementation baseline `8dfb809c47d9b6fb451561ed6ebffad8bd28c6a2` with Gate 4a working-tree changes (`crates/aurora-ai/src/{config.rs,main.rs,supervisor.rs}`). Verified: authoritative explicit `SupervisorConfig::app_dir` (never falls back), deterministic auto-discovery order (`<exe_dir>/worker-bundle` $\to$ `<exe_dir parent>/worker-bundle` via `Path::parent()` $\to$ `/usr/lib/aurora-ai`, failing closed on malformed higher-priority candidates), no production `working_dir` fallback, separate `LauncherProbe` explicit `app_dir` behaviour, preliminary 5-file layout validation, `resolve_launcher_path()` executable preflight validation, and `--app-dir <PATH>` CLI wiring.
+    - *Verification Evidence:* `cargo test -p aurora-ai -- --test-threads=1` (**224 passed, 0 failed, 2 ignored** pre-existing host-only tests), `cargo clippy -p aurora-ai --all-targets -- -D warnings` (0 warnings), modified-file `rustfmt --edition 2021 --check` passed, and `git diff --check` passed.
+    - *Non-Blocking Follow-Up Hardening (Low / Informational):* trailing-slash symlink handling under POSIX `lstat` (mitigated in production by Gate 3's component-wise `O_NOFOLLOW`), effective-UID executable permission semantics (`access(X_OK)` vs `faccessat(..., AT_EACCESS)` when `ruid != euid`), CLI diagnostic/test-coverage refinements (rejecting/diagnosing flag-like `--app-dir` values and explicit assertions for symlinked/non-regular `worker/` entries and direct `resolve_app_dir()` wrapper checks), and documented last-value-wins duplicate `--app-dir` CLI convention.
+* **Remaining Deliverables (Phase 4 Gate 4b+ — Not Started):**
+  * **Gate 4b+ (Not Started):** `WorkerSupervisor` `--mode production` invocation, bidirectional `UnixStream::pair()` FD 5 seal barrier, Event 2c/3c verification, shared `handshake_timeout` deadline (`crates/aurora-ai`), and end-to-end sandboxed Python worker verification (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs`). Requires separate authorization before implementation.
 * **Reference Plan:** [`docs/plans/m10/m10c-plan.md`](plans/m10/m10c-plan.md)
 
 ---
