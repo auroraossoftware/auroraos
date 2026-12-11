@@ -310,25 +310,32 @@ def init_socket_from_fd(raw_fd: int = 0) -> socket.socket:
     3. Atomically redirects raw_fd (FD 0) to /dev/null via dup2.
     4. Replaces sys.stdin with a /dev/null reader on raw_fd with closefd=False to prevent accidental closure.
     """
-    # Step 1: Duplicate socket handle
+    # Step 1: Duplicate socket handle (never assumes a fixed target FD number)
     sock = socket.fromfd(raw_fd, socket.AF_UNIX, socket.SOCK_STREAM)
 
-    # Step 2: Prevent existing sys.stdin wrapper from closing FD 0 or reused descriptors on GC
-    old_stdin = sys.stdin
-    if old_stdin is not None:
+    try:
+        # Step 2: Prevent existing sys.stdin wrapper from closing FD 0 or reused descriptors on GC
+        old_stdin = sys.stdin
+        if old_stdin is not None:
+            try:
+                old_stdin.close()
+            except Exception:
+                pass
+
+        # Step 3: Redirect raw descriptor to /dev/null
+        devnull_fd = os.open(os.devnull, os.O_RDONLY)
+        if devnull_fd != raw_fd:
+            os.dup2(devnull_fd, raw_fd)
+            os.close(devnull_fd)
+
+        # Step 4: Re-bind sys.stdin with closefd=False
+        sys.stdin = open(raw_fd, "r", closefd=False)
+    except BaseException:
         try:
-            old_stdin.close()
+            sock.close()
         except Exception:
             pass
-
-    # Step 3: Redirect raw descriptor to /dev/null
-    devnull_fd = os.open(os.devnull, os.O_RDONLY)
-    if devnull_fd != raw_fd:
-        os.dup2(devnull_fd, raw_fd)
-        os.close(devnull_fd)
-
-    # Step 4: Re-bind sys.stdin with closefd=False
-    sys.stdin = open(raw_fd, "r", closefd=False)
+        raise
     return sock
 
 
@@ -413,6 +420,9 @@ def run_worker_socket(
     except (BrokenPipeError, ConnectionResetError):
         # Daemon disconnected
         return 0
+    except OSError as e:
+        print(f"[worker] Fatal IPC socket error: {e}", file=sys.stderr)
+        return 1
     finally:
         try:
             sock_file.close()
@@ -471,11 +481,26 @@ def main(args: Optional[list[str]] = None) -> int:
     parsed = parser.parse_args(args if args is not None else sys.argv[1:])
 
     if parsed.ipc_fd is not None:
-        sock = init_socket_from_fd(parsed.ipc_fd)
+        try:
+            sock = init_socket_from_fd(parsed.ipc_fd)
+        except OSError as e:
+            print(f"[worker] Failed to initialize IPC socket from FD {parsed.ipc_fd}: {e}", file=sys.stderr)
+            return 1
         return run_worker_socket(sock, simulate_incompatible_version=parsed.simulate_incompatible_version)
-    elif parsed.stdio_ipc or "AURORA_AI_IPC_FD" in os.environ:
-        raw_fd = int(os.environ.get("AURORA_AI_IPC_FD", 0))
-        sock = init_socket_from_fd(raw_fd)
+    elif parsed.stdio_ipc:
+        try:
+            sock = init_socket_from_fd(0)
+        except OSError as e:
+            print(f"[worker] Failed to initialize IPC socket from FD 0: {e}", file=sys.stderr)
+            return 1
+        return run_worker_socket(sock, simulate_incompatible_version=parsed.simulate_incompatible_version)
+    elif "AURORA_AI_IPC_FD" in os.environ:
+        raw_fd = int(os.environ["AURORA_AI_IPC_FD"])
+        try:
+            sock = init_socket_from_fd(raw_fd)
+        except OSError as e:
+            print(f"[worker] Failed to initialize IPC socket from FD {raw_fd}: {e}", file=sys.stderr)
+            return 1
         return run_worker_socket(sock, simulate_incompatible_version=parsed.simulate_incompatible_version)
     elif parsed.socket_path:
         return run_worker(
