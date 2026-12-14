@@ -55,6 +55,63 @@ impl From<serde_json::Error> for IpcError {
     }
 }
 
+/// Reads a single newline-terminated frame from `reader` into `pending` up to `max_bytes` bytes,
+/// preserving partially accumulated frame bytes across `WouldBlock` / `TimedOut` / `Interrupted`.
+///
+/// # Security & Framing Guarantees
+/// - Bounded by `max_bytes` in raw wire bytes, inclusive of the terminating `\n`.
+/// - Retries `ErrorKind::Interrupted` automatically; propagates `WouldBlock` without discarding
+///   already-accumulated bytes in `pending`.
+/// - If the stream exceeds `max_bytes` before encountering `\n`, consumes the offending chunk,
+///   clears `pending`, and returns `IpcError::FrameTooLarge`.
+/// - If the stream reaches EOF without a terminating `\n`, clears `pending` and returns
+///   `IpcError::UnterminatedFrame`.
+/// - Returns `Ok(None)` only on clean EOF with an empty `pending` buffer.
+pub fn read_bounded_line_buffered<R: BufRead>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, IpcError> {
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(IpcError::Io(e)),
+        };
+
+        if available.is_empty() {
+            if pending.is_empty() {
+                return Ok(None);
+            } else {
+                pending.clear();
+                return Err(IpcError::UnterminatedFrame);
+            }
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let consume_len = pos + 1;
+            if pending.len() + consume_len > max_bytes {
+                reader.consume(consume_len);
+                pending.clear();
+                return Err(IpcError::FrameTooLarge);
+            }
+            pending.extend_from_slice(&available[..consume_len]);
+            reader.consume(consume_len);
+            return Ok(Some(std::mem::take(pending)));
+        } else {
+            if pending.len() + available.len() >= max_bytes {
+                let len = available.len();
+                reader.consume(len);
+                pending.clear();
+                return Err(IpcError::FrameTooLarge);
+            }
+            pending.extend_from_slice(available);
+            let len = available.len();
+            reader.consume(len);
+        }
+    }
+}
+
 /// Reads a single newline-terminated frame from the stream up to `max_bytes` bytes.
 ///
 /// # Security & Framing Guarantees
@@ -66,38 +123,8 @@ pub fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, IpcError> {
-    let mut buf = Vec::new();
-
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            } else {
-                return Err(IpcError::UnterminatedFrame);
-            }
-        }
-
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let consume_len = pos + 1;
-            if buf.len() + consume_len > max_bytes {
-                reader.consume(consume_len);
-                return Err(IpcError::FrameTooLarge);
-            }
-            buf.extend_from_slice(&available[..consume_len]);
-            reader.consume(consume_len);
-            return Ok(Some(buf));
-        } else {
-            if buf.len() + available.len() >= max_bytes {
-                let len = available.len();
-                reader.consume(len);
-                return Err(IpcError::FrameTooLarge);
-            }
-            buf.extend_from_slice(available);
-            let len = available.len();
-            reader.consume(len);
-        }
-    }
+    let mut pending = Vec::new();
+    read_bounded_line_buffered(reader, &mut pending, max_bytes)
 }
 
 /// Transmits a typed daemon message across the stream followed by a newline delimiter.
@@ -130,6 +157,34 @@ pub fn send_worker_message<W: Write>(
     Ok(())
 }
 
+/// Parses a single newline-delimited raw worker frame into a `WorkerToDaemonMessage`,
+/// returning `Ok(None)` for whitespace-only lines.
+pub fn parse_worker_message_line(
+    line_bytes: &[u8],
+) -> Result<Option<WorkerToDaemonMessage>, IpcError> {
+    let without_nl = line_bytes.strip_suffix(b"\n").unwrap_or(line_bytes);
+    let trimmed = without_nl.strip_suffix(b"\r").unwrap_or(without_nl);
+
+    if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+
+    let message: WorkerToDaemonMessage = serde_json::from_slice(trimmed)?;
+    Ok(Some(message))
+}
+
+/// Reads a single newline-delimited worker message using a caller-owned `pending` line buffer
+/// so partial frames survive `WouldBlock` on nonblocking streams.
+pub fn read_worker_message_buffered<R: BufRead>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+) -> Result<Option<WorkerToDaemonMessage>, IpcError> {
+    let Some(line_bytes) = read_bounded_line_buffered(reader, pending, MAX_IPC_FRAME_SIZE)? else {
+        return Ok(None);
+    };
+    parse_worker_message_line(&line_bytes)
+}
+
 /// Reads a single newline-delimited message from the stream and deserializes it into a worker message.
 pub fn read_worker_message<R: BufRead>(
     reader: &mut R,
@@ -138,19 +193,7 @@ pub fn read_worker_message<R: BufRead>(
         Some(b) => b,
         None => return Ok(None),
     };
-
-    let trimmed = line_bytes
-        .strip_suffix(b"\n")
-        .unwrap_or(&line_bytes)
-        .strip_suffix(b"\r")
-        .unwrap_or(&line_bytes);
-
-    if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(None);
-    }
-
-    let message: WorkerToDaemonMessage = serde_json::from_slice(trimmed)?;
-    Ok(Some(message))
+    parse_worker_message_line(&line_bytes)
 }
 
 /// Reads a single newline-delimited message from the stream and deserializes it into a daemon message.
@@ -335,5 +378,162 @@ mod tests {
         // If the connection were NOT dropped, cursor position would be inside the oversized frame.
         // This test proves that the application layer must discard/close the reader upon FrameTooLarge.
         drop(cursor); // Simulates supervisor connection teardown (self.reader = None)
+    }
+
+    #[test]
+    fn test_read_bounded_line_buffered_preserves_fragments_across_wouldblock() {
+        use std::io::{BufReader, Read};
+
+        struct FragmentedWouldBlockReader {
+            chunks: Vec<std::io::Result<Vec<u8>>>,
+            idx: usize,
+        }
+
+        impl Read for FragmentedWouldBlockReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let next = std::mem::replace(&mut self.chunks[self.idx], Ok(Vec::new()));
+                self.idx += 1;
+                match next {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(out.len());
+                        out[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+
+        let msg = WorkerToDaemonMessage::HandshakeResponse(
+            aurora_protocol::HandshakeResponse::new_ready("0.1.0"),
+        );
+        let full = format!("{}\n", serde_json::to_string(&msg).unwrap());
+        let split1 = full.len() / 3;
+        let split2 = (2 * full.len()) / 3;
+
+        let mock = FragmentedWouldBlockReader {
+            chunks: vec![
+                Ok(full.as_bytes()[..split1].to_vec()),
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                Ok(full.as_bytes()[split1..split2].to_vec()),
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                Ok(full.as_bytes()[split2..].to_vec()),
+            ],
+            idx: 0,
+        };
+
+        let mut reader = BufReader::new(mock);
+        let mut pending = Vec::new();
+
+        // First call gets chunk 1 then hits WouldBlock -> must preserve partial bytes
+        let err1 = read_worker_message_buffered(&mut reader, &mut pending).unwrap_err();
+        assert!(matches!(
+            err1,
+            IpcError::Io(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(pending, full.as_bytes()[..split1]);
+
+        // Second call gets chunk 2 then hits WouldBlock -> must accumulate chunk 1 + chunk 2
+        let err2 = read_worker_message_buffered(&mut reader, &mut pending).unwrap_err();
+        assert!(matches!(
+            err2,
+            IpcError::Io(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(pending, full.as_bytes()[..split2]);
+
+        // Third call completes the frame and clears pending
+        let decoded = read_worker_message_buffered(&mut reader, &mut pending)
+            .unwrap()
+            .expect("expected complete HandshakeResponse");
+        assert!(pending.is_empty());
+        assert_eq!(decoded, msg);
+
+        // Clean EOF after complete frame
+        assert!(read_worker_message_buffered(&mut reader, &mut pending)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_read_bounded_line_buffered_detects_eof_mid_frame_and_oversized_across_wouldblock() {
+        use std::io::{BufReader, Read};
+
+        struct SeqReader {
+            chunks: Vec<std::io::Result<Vec<u8>>>,
+            idx: usize,
+            off: usize,
+        }
+        impl SeqReader {
+            fn new(chunks: Vec<std::io::Result<Vec<u8>>>) -> Self {
+                Self {
+                    chunks,
+                    idx: 0,
+                    off: 0,
+                }
+            }
+        }
+        impl Read for SeqReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                match &self.chunks[self.idx] {
+                    Ok(b) => {
+                        let rem = &b[self.off..];
+                        let n = rem.len().min(out.len());
+                        out[..n].copy_from_slice(&rem[..n]);
+                        self.off += n;
+                        if self.off >= b.len() {
+                            self.idx += 1;
+                            self.off = 0;
+                        }
+                        Ok(n)
+                    }
+                    Err(e) => {
+                        let kind = e.kind();
+                        let msg = e.to_string();
+                        self.idx += 1;
+                        self.off = 0;
+                        Err(std::io::Error::new(kind, msg))
+                    }
+                }
+            }
+        }
+
+        // 1. Mid-frame EOF after WouldBlock
+        let mut reader1 = BufReader::new(SeqReader::new(vec![
+            Ok(b"{\"type\":\"handshake_response\"".to_vec()),
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        ]));
+        let mut pending1 = Vec::new();
+        assert!(matches!(
+            read_worker_message_buffered(&mut reader1, &mut pending1),
+            Err(IpcError::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(matches!(
+            read_worker_message_buffered(&mut reader1, &mut pending1),
+            Err(IpcError::UnterminatedFrame)
+        ));
+        assert!(pending1.is_empty());
+
+        // 2. Oversized frame accumulated across fragments
+        let mut reader2 = BufReader::new(SeqReader::new(vec![
+            Ok(vec![b'a'; 300_000]),
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            Ok(vec![b'b'; 230_000]),
+        ]));
+        let mut pending2 = Vec::new();
+        assert!(matches!(
+            read_worker_message_buffered(&mut reader2, &mut pending2),
+            Err(IpcError::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(matches!(
+            read_worker_message_buffered(&mut reader2, &mut pending2),
+            Err(IpcError::FrameTooLarge)
+        ));
+        assert!(pending2.is_empty());
     }
 }

@@ -9,13 +9,16 @@ use crate::cgroup::{ActiveBackendKind, CgroupHandle, CgroupManager, CgroupTeleme
 use crate::config::{SandboxMode, SupervisorConfig, TestSpawnerConfig};
 use crate::dispatcher::CapabilityDispatcher;
 use crate::identity::CallerIdentity;
-use crate::ipc::{read_worker_message, send_daemon_message, IpcError};
+use crate::ipc::{
+    parse_worker_message_line, read_bounded_line_buffered, read_worker_message,
+    send_daemon_message, IpcError, MAX_IPC_FRAME_SIZE,
+};
 use crate::policy::{PolicyDecision, PolicyEngine};
 use crate::stderr_drain::StderrDrain;
 use crate::sync_client::{
     cleanup_host_sandbox_root, create_host_sandbox_root, is_pidfd_alive, pidfd_open,
-    run_fd3_sync_protocol, wait_for_boot_ack, ExpectedExecutableIdentity, SyncProtocolError,
-    VerifiedWorkerIdentity,
+    run_fd3_sync_protocol_until, run_production_fd5_handshake, wait_for_boot_ack_until,
+    ExpectedExecutableIdentity, SyncProtocolError, VerifiedWorkerIdentity,
 };
 use aurora_protocol::{
     CapabilityResult, DaemonToWorkerMessage, Handshake, HandshakeResponse, HandshakeStatus,
@@ -28,7 +31,7 @@ use std::ffi::CString;
 use std::io::{BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -80,6 +83,7 @@ pub enum SupervisorError {
     SandboxUnavailable(String),
     LauncherSyncFailed(String),
     ExecHandoffFailed(String),
+    BootstrapSealFailed(String),
     HandshakeTimeout,
     WorkerPrematureExit(Option<i32>),
     IncompatibleProtocolVersion {
@@ -119,6 +123,9 @@ impl std::fmt::Display for SupervisorError {
             Self::SandboxUnavailable(msg) => write!(f, "sandbox containment unavailable: {msg}"),
             Self::LauncherSyncFailed(msg) => write!(f, "launcher synchronization failed: {msg}"),
             Self::ExecHandoffFailed(msg) => write!(f, "worker exec handoff failed: {msg}"),
+            Self::BootstrapSealFailed(msg) => {
+                write!(f, "bootstrap seal or verification failed: {msg}")
+            }
             Self::HandshakeTimeout => write!(f, "timed out waiting for worker handshake"),
             Self::WorkerPrematureExit(code) => {
                 write!(f, "worker exited prematurely with code: {code:?}")
@@ -586,6 +593,7 @@ pub struct WorkerSupervisor {
     confined_worker: Option<VerifiedWorkerIdentity>,
     active_running_degraded: bool,
     last_landlock_abi: Option<u32>,
+    last_seccomp_filters: Option<u32>,
     _not_send_sync: std::marker::PhantomData<*const ()>,
 }
 
@@ -633,6 +641,7 @@ impl WorkerSupervisor {
             confined_worker: None,
             active_running_degraded: false,
             last_landlock_abi: None,
+            last_seccomp_filters: None,
             _not_send_sync: std::marker::PhantomData,
         }
     }
@@ -670,6 +679,7 @@ impl WorkerSupervisor {
             confined_worker: None,
             active_running_degraded: false,
             last_landlock_abi: None,
+            last_seccomp_filters: None,
             _not_send_sync: std::marker::PhantomData,
         }
     }
@@ -708,6 +718,7 @@ impl WorkerSupervisor {
             confined_worker: None,
             active_running_degraded: false,
             last_landlock_abi: None,
+            last_seccomp_filters: None,
             _not_send_sync: std::marker::PhantomData,
         })
     }
@@ -823,6 +834,11 @@ impl WorkerSupervisor {
     /// Returns the Landlock ABI reported during the latest launcher sync, if any.
     pub fn landlock_abi(&self) -> Option<u32> {
         self.last_landlock_abi
+    }
+
+    /// Returns the post-seal `Seccomp_filters` count observed during the latest production launch.
+    pub fn last_seccomp_filters(&self) -> Option<u32> {
+        self.last_seccomp_filters
     }
 
     /// Returns retained bounded stderr lines from the worker stderr reader thread.
@@ -960,12 +976,25 @@ impl WorkerSupervisor {
         self.resolve_app_dir_with_source().map(|(p, _)| p)
     }
 
-    /// Returns the `--app-dir` argument for launcher invocation in Gate 4a.
+    /// Returns the `--app-dir` argument for `LauncherProbe` invocations only.
     ///
-    /// `LauncherProbe` and pre-Gate-4b launcher invocations pass only an explicitly configured
-    /// `SupervisorConfig::app_dir`, never falling back to `SupervisorConfig::working_dir`.
+    /// `LauncherProbe` passes only an explicitly configured `SupervisorConfig::app_dir`, never
+    /// falling back to `SupervisorConfig::working_dir`. Production launches use `resolve_app_dir()`.
     fn launcher_app_dir_arg(&self) -> Option<&Path> {
         self.config.app_dir.as_deref()
+    }
+
+    /// Resolves `(mode, Option<app_dir>)` for confined launcher execution.
+    fn launcher_mode_and_app_dir(
+        &self,
+    ) -> Result<(&'static str, Option<PathBuf>), SupervisorError> {
+        match &self.config.test_spawner {
+            Some(TestSpawnerConfig::LauncherProbe { .. }) => Ok((
+                "launcher-probe",
+                self.launcher_app_dir_arg().map(Path::to_path_buf),
+            )),
+            _ => Ok(("production", Some(self.resolve_app_dir()?))),
+        }
     }
 
     /// Spawns and handshakes according to configured mode and approved boundaries.
@@ -1038,102 +1067,55 @@ impl WorkerSupervisor {
             });
         }
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| SupervisorError::WorkerSpawnFailed(e.to_string()))?;
 
-        let version = self.perform_ipc_handshake(daemon_stream, &mut child)?;
+        let deadline = Instant::now() + self.config.handshake_timeout;
         self.child = Some(child);
-        self.active_running_degraded = false;
-        Ok(version)
+        match self.perform_ipc_handshake_until(daemon_stream, deadline, None) {
+            Ok(version) => {
+                self.active_running_degraded = false;
+                Ok(version)
+            }
+            Err(e) => Err(self.cleanup_and_merge_error(e)),
+        }
     }
 
-    /// Confined Phase 3 production/probe startup sequence:
-    /// gate FD 4 -> cgroup setup & verify -> FD 3 WORKER_FORKED -> pidfd/starttime/PPid ->
-    /// SANDBOX_READY -> EOF + /proc/<Pw>/exe verification -> FD 5 boot ack -> FD 0 IPC handshake.
-    fn spawn_confined_launcher_and_handshake(&mut self) -> Result<String, SupervisorError> {
-        if self.config.sandbox_mode == SandboxMode::Strict
-            && !self.unresolved_cgroup_cleanups.is_empty()
-        {
-            self.retry_unresolved_cgroup_cleanups()?;
-        }
-
-        // Sync D-Bus overrides only after any unresolved Strict-mode cgroups have been cleaned up
-        // so cleanup always uses the original connection/configuration.
-        self.sync_cgroup_manager_config()?;
-
-        let launcher_path = self.resolve_launcher_path()?;
-        let (probe_opt, expected_host_exe) = match &self.config.test_spawner {
+    /// Builds the command and resolves mode/app-dir for confined launcher launches.
+    fn build_launcher_command(
+        &self,
+        launcher_path: &Path,
+        sandbox_root: &Path,
+    ) -> Result<(Command, bool), SupervisorError> {
+        let probe_opt = match &self.config.test_spawner {
             Some(TestSpawnerConfig::LauncherProbe {
                 probe_exe,
                 probe_args,
-                expected_exec_path,
                 simulate_exec_failure,
-            }) => {
-                let target_for_id = expected_exec_path
-                    .as_deref()
-                    .unwrap_or(probe_exe.as_path())
-                    .to_path_buf();
-                (
-                    Some((
-                        probe_exe.clone(),
-                        probe_args.clone(),
-                        *simulate_exec_failure,
-                    )),
-                    target_for_id,
-                )
-            }
-            _ => (None, PathBuf::from("/usr/bin/python3")),
+                ..
+            }) => Some((
+                probe_exe.clone(),
+                probe_args.clone(),
+                *simulate_exec_failure,
+            )),
+            _ => None,
         };
 
-        let expected_exe =
-            ExpectedExecutableIdentity::from_host_path(&expected_host_exe).map_err(|e| {
-                SupervisorError::SandboxUnavailable(format!(
-                    "expected executable {} metadata unavailable: {e}",
-                    expected_host_exe.display()
-                ))
-            })?;
+        let (mode_arg, resolved_app_dir) = self.launcher_mode_and_app_dir()?;
 
-        self.generation += 1;
-        let generation = self.generation;
-
-        let sandbox_root = create_host_sandbox_root(generation).map_err(|e| {
-            SupervisorError::SandboxUnavailable(format!("failed creating 0700 sandbox root: {e}"))
-        })?;
-        self.active_sandbox_root = Some(sandbox_root.clone());
-
-        let (daemon_stream, worker_stream) = UnixStream::pair().map_err(SupervisorError::Io)?;
-        let daemon_stream = stage_stream_above_9(daemon_stream)?;
-        let worker_stream = stage_stream_above_9(worker_stream)?;
-
-        let (sync_read, sync_write) = create_cloexec_pipe_staged()?;
-        let (gate_read, mut gate_write) = create_cloexec_pipe_staged()?;
-        let (boot_ack_read, boot_ack_write) = create_cloexec_pipe_staged()?;
-        let (stderr_read, stderr_write) = create_cloexec_pipe_staged()?;
-
-        // Dedicated worker-scoped synchronous stderr drain thread owning `stderr_read`
-        let drain = StderrDrain::spawn(stderr_read).map_err(SupervisorError::Io)?;
-        self.stderr_drain = Some(drain);
-
-        let daemon_fd = daemon_stream.as_raw_fd();
-        let w_fd = worker_stream.as_raw_fd();
-        let l_fd = stderr_write.as_raw_fd();
-        let s_fd = sync_write.as_raw_fd();
-        let g_fd = gate_read.as_raw_fd();
-        let a_fd = boot_ack_write.as_raw_fd();
-        let parent_pid = std::process::id() as libc::pid_t;
-
-        let mut cmd = Command::new(&launcher_path);
+        let mut cmd = Command::new(launcher_path);
+        cmd.arg("--mode").arg(mode_arg);
         cmd.arg(match self.config.sandbox_mode {
             SandboxMode::Strict => "--strict",
             SandboxMode::Permissive => "--permissive",
         });
-        cmd.arg("--sandbox-root").arg(&sandbox_root);
+        cmd.arg("--sandbox-root").arg(sandbox_root);
         cmd.arg("--sync-fd").arg("3");
         cmd.arg("--cgroup-gate-fd").arg("4");
         cmd.arg("--boot-ack-fd").arg("5");
 
-        if let Some(app_dir) = self.launcher_app_dir_arg() {
+        if let Some(app_dir) = resolved_app_dir {
             cmd.arg("--app-dir").arg(app_dir);
         }
 
@@ -1156,9 +1138,116 @@ impl WorkerSupervisor {
         cmd.stderr(Stdio::null());
         cmd.process_group(0);
 
+        Ok((cmd, probe_opt.is_some()))
+    }
+
+    /// Confined Gate 4b production / Phase 3 probe startup sequence:
+    /// gate FD 4 -> shared deadline -> FD 3 sync -> pidfd/starttime/PPid ->
+    /// FD 5 barrier (two-phase UnixStream in production; 0x02 pipe in LauncherProbe) ->
+    /// FD 0 nonblocking IPC handshake.
+    fn spawn_confined_launcher_and_handshake(&mut self) -> Result<String, SupervisorError> {
+        if self.config.sandbox_mode == SandboxMode::Strict
+            && !self.unresolved_cgroup_cleanups.is_empty()
+        {
+            self.retry_unresolved_cgroup_cleanups()?;
+        }
+
+        // Sync D-Bus overrides only after any unresolved Strict-mode cgroups have been cleaned up
+        // so cleanup always uses the original connection/configuration.
+        self.sync_cgroup_manager_config()?;
+
+        let launcher_path = self.resolve_launcher_path()?;
+        let expected_host_exe = match &self.config.test_spawner {
+            Some(TestSpawnerConfig::LauncherProbe {
+                probe_exe,
+                expected_exec_path,
+                ..
+            }) => expected_exec_path
+                .as_deref()
+                .unwrap_or(probe_exe.as_path())
+                .to_path_buf(),
+            _ => PathBuf::from("/usr/bin/python3"),
+        };
+
+        let expected_exe =
+            ExpectedExecutableIdentity::from_host_path(&expected_host_exe).map_err(|e| {
+                SupervisorError::SandboxUnavailable(format!(
+                    "expected executable {} metadata unavailable: {e}",
+                    expected_host_exe.display()
+                ))
+            })?;
+
+        // Fail early on missing/invalid bundle before creating sandbox dirs or spawning descriptors.
+        let is_probe = matches!(
+            &self.config.test_spawner,
+            Some(TestSpawnerConfig::LauncherProbe { .. })
+        );
+        if !is_probe {
+            let _ = self.resolve_app_dir()?;
+        }
+
+        self.generation += 1;
+        let generation = self.generation;
+
+        let sandbox_root = create_host_sandbox_root(generation).map_err(|e| {
+            SupervisorError::SandboxUnavailable(format!("failed creating 0700 sandbox root: {e}"))
+        })?;
+        self.active_sandbox_root = Some(sandbox_root.clone());
+
+        let (mut cmd, is_probe_cmd) = self.build_launcher_command(&launcher_path, &sandbox_root)?;
+
+        let (daemon_stream, worker_stream) = UnixStream::pair().map_err(SupervisorError::Io)?;
+        let daemon_stream = stage_stream_above_9(daemon_stream)?;
+        let worker_stream = stage_stream_above_9(worker_stream)?;
+
+        let (sync_read, sync_write) = create_cloexec_pipe_staged()?;
+        let (gate_read, mut gate_write) = create_cloexec_pipe_staged()?;
+        let (stderr_read, stderr_write) = create_cloexec_pipe_staged()?;
+
+        // Production FD 5 uses a bidirectional UnixStream::pair(); LauncherProbe keeps the Phase 3
+        // unidirectional pipe contract.
+        enum BootAckParentHandle {
+            ProductionStream(UnixStream),
+            ProbePipe(OwnedFd),
+        }
+
+        let (boot_ack_parent, boot_ack_child, boot_ack_daemon_fd_in_child, a_fd) = if is_probe {
+            let (r, w) = create_cloexec_pipe_staged()?;
+            let a_fd = w.as_raw_fd();
+            (BootAckParentHandle::ProbePipe(r), w, -1, a_fd)
+        } else {
+            let (s_daemon, s_worker) = UnixStream::pair().map_err(SupervisorError::Io)?;
+            let s_daemon = stage_stream_above_9(s_daemon)?;
+            let s_worker = stage_stream_above_9(s_worker)?;
+            let daemon_end_fd = s_daemon.as_raw_fd();
+            let worker_child_fd = OwnedFd::from(s_worker);
+            let worker_end_fd = worker_child_fd.as_raw_fd();
+            (
+                BootAckParentHandle::ProductionStream(s_daemon),
+                worker_child_fd,
+                daemon_end_fd,
+                worker_end_fd,
+            )
+        };
+
+        // Dedicated worker-scoped synchronous stderr drain thread owning `stderr_read`
+        let drain = StderrDrain::spawn(stderr_read).map_err(SupervisorError::Io)?;
+        self.stderr_drain = Some(drain);
+
+        let daemon_fd = daemon_stream.as_raw_fd();
+        let w_fd = worker_stream.as_raw_fd();
+        let l_fd = stderr_write.as_raw_fd();
+        let s_fd = sync_write.as_raw_fd();
+        let g_fd = gate_read.as_raw_fd();
+        let parent_pid = std::process::id() as libc::pid_t;
+
         unsafe {
             cmd.pre_exec(move || {
                 if libc::close(daemon_fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if boot_ack_daemon_fd_in_child >= 0 && libc::close(boot_ack_daemon_fd_in_child) != 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 let mut empty_set: libc::sigset_t = std::mem::zeroed();
@@ -1184,17 +1273,17 @@ impl WorkerSupervisor {
             });
         }
 
-        let mut child = match cmd.spawn() {
+        let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 drop(worker_stream);
                 drop(stderr_write);
                 drop(sync_write);
                 drop(gate_read);
-                drop(boot_ack_write);
+                drop(boot_ack_child);
                 drop(gate_write);
                 drop(sync_read);
-                drop(boot_ack_read);
+                drop(boot_ack_parent);
                 let primary = SupervisorError::SandboxUnavailable(format!(
                     "failed to spawn launcher {}: {e}",
                     launcher_path.display()
@@ -1208,17 +1297,18 @@ impl WorkerSupervisor {
         drop(stderr_write);
         drop(sync_write);
         drop(gate_read);
-        drop(boot_ack_write);
+        drop(boot_ack_child);
 
         let pl_pid = child.id();
+        self.child = Some(child);
         let pidfd_l = match pidfd_open(pl_pid) {
             Ok(fd) => fd,
             Err(e) => {
+                // Launcher is still paused before FD 4 gate release; dropping `gate_write` sends
+                // EOF so normal `cleanup_active_worker()` terminates and reaps `self.child` uniformly.
                 drop(gate_write);
                 drop(sync_read);
-                drop(boot_ack_read);
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(boot_ack_parent);
                 let primary = SupervisorError::SandboxUnavailable(format!(
                     "pidfd_open(Pl={pl_pid}) failed: {e}"
                 ));
@@ -1226,7 +1316,6 @@ impl WorkerSupervisor {
             }
         };
 
-        self.child = Some(child);
         self.launcher_pidfd = Some(pidfd_l);
 
         // Event 0: Place paused launcher into systemd scope / delegated cgroup & verify BEFORE gate release.
@@ -1245,7 +1334,7 @@ impl WorkerSupervisor {
                 // Strict refusal or cgroup failure: never release gate!
                 drop(gate_write);
                 drop(sync_read);
-                drop(boot_ack_read);
+                drop(boot_ack_parent);
                 let primary = SupervisorError::SandboxUnavailable(e.to_string());
                 return Err(self.cleanup_and_merge_error(primary));
             }
@@ -1261,28 +1350,42 @@ impl WorkerSupervisor {
         drop(gate_write);
         if let Err(e) = gate_ok {
             drop(sync_read);
-            drop(boot_ack_read);
+            drop(boot_ack_parent);
             let primary = SupervisorError::LauncherSyncFailed(format!(
                 "failed writing startup gate release: {e}"
             ));
             return Err(self.cleanup_and_merge_error(primary));
         }
 
-        // Events 1 & 2: FD 3 sync state machine, pidfd/starttime/PPid binding, and /proc/<Pw>/exe verification.
+        // Single shared deadline across FD 3 sync, Event 2c/FD 5/Event 3c, and FD 0 IPC handshake.
+        let deadline = Instant::now() + self.config.handshake_timeout;
+
+        // Events 1 & 2: FD 3 sync state machine and pidfd/starttime/PPid binding.
+        // In LauncherProbe, /proc/<Pw>/exe is checked immediately on FD3 EOF (Phase 3);
+        // in production, /proc/<Pw>/exe + status baseline are checked at Event 2c (between 0x01 and 0x02).
         let pidfd_l_ref = self.launcher_pidfd.as_ref().expect("pidfd_l set");
         let active_cg_ref = self.active_cgroup.as_ref();
         let cgroup_mgr_ref = &self.cgroup_manager;
-        let sync_res = run_fd3_sync_protocol(
+        let verify_exec_immediately = is_probe_cmd;
+        let sync_res = run_fd3_sync_protocol_until(
             &sync_read,
             pl_pid,
             pidfd_l_ref,
             expected_exe,
-            self.config.handshake_timeout,
+            deadline,
+            self.signalfd,
+            verify_exec_immediately,
             |pw| {
                 if let Some(handle) = active_cg_ref {
                     cgroup_mgr_ref
                         .verify_worker_membership(pw, handle)
-                        .map_err(|e| SyncProtocolError::ProtocolViolation(e.to_string()))?;
+                        .map_err(|e| {
+                            if verify_exec_immediately {
+                                SyncProtocolError::ProtocolViolation(e.to_string())
+                            } else {
+                                SyncProtocolError::BootstrapSealFailed(e.to_string())
+                            }
+                        })?;
                 }
                 Ok(())
             },
@@ -1291,32 +1394,9 @@ impl WorkerSupervisor {
 
         let verified = match sync_res {
             Ok(v) => v,
-            Err(SyncProtocolError::SandboxSetupRefused {
-                err_code,
-                failure_stage,
-                os_errno,
-                detail,
-            }) => {
-                drop(boot_ack_read);
-                let primary = SupervisorError::SandboxUnavailable(format!(
-                    "launcher refused startup (code={err_code}, stage=0x{failure_stage:02x}, errno={os_errno}): {detail}"
-                ));
-                return Err(self.cleanup_and_merge_error(primary));
-            }
-            Err(SyncProtocolError::ExecHandoffFailed {
-                err_code,
-                os_errno,
-                detail,
-            }) => {
-                drop(boot_ack_read);
-                let primary = SupervisorError::ExecHandoffFailed(format!(
-                    "code={err_code:?}, errno={os_errno:?}: {detail}"
-                ));
-                return Err(self.cleanup_and_merge_error(primary));
-            }
-            Err(other) => {
-                drop(boot_ack_read);
-                let primary = SupervisorError::LauncherSyncFailed(other.to_string());
+            Err(e) => {
+                drop(boot_ack_parent);
+                let primary = self.map_sync_protocol_error(e, is_probe);
                 return Err(self.cleanup_and_merge_error(primary));
             }
         };
@@ -1326,8 +1406,12 @@ impl WorkerSupervisor {
                 .cgroup_manager
                 .verify_worker_membership(verified.worker_pid, handle)
             {
-                drop(boot_ack_read);
-                let primary = SupervisorError::SandboxUnavailable(e.to_string());
+                drop(boot_ack_parent);
+                let primary = if is_probe {
+                    SupervisorError::SandboxUnavailable(e.to_string())
+                } else {
+                    SupervisorError::BootstrapSealFailed(e.to_string())
+                };
                 return Err(self.cleanup_and_merge_error(primary));
             }
         }
@@ -1335,22 +1419,70 @@ impl WorkerSupervisor {
         self.last_landlock_abi = Some(verified.landlock_abi);
         self.confined_worker = Some(verified);
 
-        // Milestone 3: Positive 0x02 acknowledgement on FD 5 (`boot_ack_read`)
-        if let Err(e) = wait_for_boot_ack(&boot_ack_read, self.config.handshake_timeout) {
-            drop(boot_ack_read);
-            let exit_code = self.wait_short_exit_code();
-            let primary = match exit_code {
-                Some(code) => SupervisorError::WorkerPrematureExit(Some(code)),
-                None => SupervisorError::LauncherSyncFailed(e.to_string()),
-            };
-            return Err(self.cleanup_and_merge_error(primary));
+        // Milestone 3: FD 5 bootstrap handshake
+        match boot_ack_parent {
+            BootAckParentHandle::ProductionStream(boot_ack_stream) => {
+                let pidfd_l_ref = self.launcher_pidfd.as_ref().expect("pidfd_l set");
+                let verified_ref = self.confined_worker.as_ref().expect("confined_worker set");
+                let active_cg_ref = self.active_cgroup.as_ref();
+                let cgroup_mgr_ref = &self.cgroup_manager;
+                let fd5_res = run_production_fd5_handshake(
+                    &boot_ack_stream,
+                    pl_pid,
+                    pidfd_l_ref,
+                    verified_ref,
+                    expected_exe,
+                    deadline,
+                    self.signalfd,
+                    |pw| {
+                        if let Some(handle) = active_cg_ref {
+                            cgroup_mgr_ref
+                                .verify_worker_membership(pw, handle)
+                                .map_err(|e| {
+                                    SyncProtocolError::BootstrapSealFailed(e.to_string())
+                                })?;
+                        }
+                        Ok(())
+                    },
+                );
+                drop(boot_ack_stream);
+                match fd5_res {
+                    Ok(seccomp_after) => {
+                        self.last_seccomp_filters = Some(seccomp_after);
+                    }
+                    Err(e) => {
+                        let primary = self.map_sync_protocol_error(e, false);
+                        return Err(self.cleanup_and_merge_error(primary));
+                    }
+                }
+            }
+            BootAckParentHandle::ProbePipe(boot_ack_read) => {
+                let ack_res = wait_for_boot_ack_until(&boot_ack_read, deadline, self.signalfd);
+                drop(boot_ack_read);
+                if let Err(e) = ack_res {
+                    let primary = self.map_sync_protocol_error(e, true);
+                    return Err(self.cleanup_and_merge_error(primary));
+                }
+            }
         }
-        drop(boot_ack_read);
 
-        // Milestone 4: Operational IPC handshake on FD 0 socketpair
-        let mut child_taken = self.child.take().expect("child present");
-        let ipc_res = self.perform_ipc_handshake(daemon_stream, &mut child_taken);
-        self.child = Some(child_taken);
+        // Milestone 4: Operational IPC handshake on FD 0 socketpair (shared deadline)
+        let pidfd_l_raw = self
+            .launcher_pidfd
+            .as_ref()
+            .expect("launcher_pidfd set")
+            .as_raw_fd();
+        let pidfd_w_raw = self
+            .confined_worker
+            .as_ref()
+            .expect("confined_worker set")
+            .worker_pidfd
+            .as_raw_fd();
+        let ipc_res = self.perform_ipc_handshake_until(
+            daemon_stream,
+            deadline,
+            Some((pidfd_l_raw, pidfd_w_raw)),
+        );
 
         match ipc_res {
             Ok(version) => {
@@ -1361,6 +1493,44 @@ impl WorkerSupervisor {
         }
     }
 
+    fn map_sync_protocol_error(
+        &mut self,
+        err: SyncProtocolError,
+        is_probe: bool,
+    ) -> SupervisorError {
+        match err {
+            SyncProtocolError::SandboxSetupRefused {
+                err_code,
+                failure_stage,
+                os_errno,
+                detail,
+            } => SupervisorError::SandboxUnavailable(format!(
+                "launcher refused startup (code={err_code}, stage=0x{failure_stage:02x}, errno={os_errno}): {detail}"
+            )),
+            SyncProtocolError::ExecHandoffFailed {
+                err_code,
+                os_errno,
+                detail,
+            } => SupervisorError::ExecHandoffFailed(format!(
+                "code={err_code:?}, errno={os_errno:?}: {detail}"
+            )),
+            SyncProtocolError::BootstrapSealFailed(msg) => SupervisorError::BootstrapSealFailed(msg),
+            SyncProtocolError::Timeout(_) => SupervisorError::HandshakeTimeout,
+            SyncProtocolError::Interrupted => SupervisorError::Interrupted,
+            SyncProtocolError::BootTransientFailure(msg)
+            | SyncProtocolError::BootAckFailed(msg) => match self.wait_short_exit_code() {
+                Some(code) => SupervisorError::WorkerPrematureExit(Some(code)),
+                None => SupervisorError::LauncherSyncFailed(msg),
+            },
+            SyncProtocolError::ProtocolViolation(msg) => {
+                let _ = is_probe;
+                SupervisorError::LauncherSyncFailed(msg)
+            }
+        }
+    }
+
+    /// Failure-path diagnostic helper bounded to 100ms to harvest a just-exited launcher status
+    /// after premature EOF or `pidfd` exit; never called before failure or on happy paths.
     fn wait_short_exit_code(&mut self) -> Option<i32> {
         let child = self.child.as_mut()?;
         let deadline = Instant::now() + Duration::from_millis(100);
@@ -1373,33 +1543,221 @@ impl WorkerSupervisor {
         None
     }
 
-    /// Executes the ADR-003 protocol handshake (`Handshake` -> `HandshakeResponse`) and wires `reader`/`writer`.
-    fn perform_ipc_handshake(
-        &mut self,
-        daemon_stream: UnixStream,
-        child: &mut Child,
-    ) -> Result<String, SupervisorError> {
-        daemon_stream
-            .set_read_timeout(Some(self.config.handshake_timeout))
-            .map_err(SupervisorError::Io)?;
-        daemon_stream
-            .set_write_timeout(Some(self.config.handshake_timeout))
-            .map_err(SupervisorError::Io)?;
-
-        let mut writer = daemon_stream.try_clone().map_err(SupervisorError::Io)?;
-        let mut reader = BufReader::new(daemon_stream);
-
-        let start = Instant::now();
-        let timeout = self.config.handshake_timeout;
-
-        let handshake_msg = DaemonToWorkerMessage::Handshake(Handshake::new("0.1.0"));
-        if let Err(e) = send_daemon_message(&mut writer, &handshake_msg) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SupervisorError::Ipc(e));
+    fn drain_signalfd_if_pending(sfd: Option<RawFd>) -> bool {
+        let Some(fd) = sfd else {
+            return false;
+        };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            let mut siginfo: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+            let _ = unsafe {
+                libc::read(
+                    fd,
+                    &mut siginfo as *mut _ as *mut libc::c_void,
+                    std::mem::size_of::<libc::signalfd_siginfo>(),
+                )
+            };
+            return true;
         }
+        false
+    }
 
-        let version = loop {
+    fn current_child_exit_code(&mut self) -> Option<i32> {
+        if let Some(ref mut child) = self.child {
+            if let Ok(Some(status)) = child.try_wait() {
+                return status.code();
+            }
+        }
+        self.wait_short_exit_code()
+    }
+
+    /// Polls `fd` for `events` alongside optional `signalfd` and `pidfds` until `deadline`.
+    /// Returns `Ok(revents_for_fd)` when `fd` has events (or `POLLHUP`/`POLLERR`), `Err(WorkerPrematureExit)`
+    /// when a monitored pidfd dies without `fd` activity, `Err(HandshakeTimeout)` on expiry, or `Err(Interrupted)`.
+    fn poll_ipc_fd_until(
+        &mut self,
+        fd: RawFd,
+        events: i16,
+        deadline: Instant,
+        pidfds: Option<(RawFd, RawFd)>,
+    ) -> Result<i16, SupervisorError> {
+        loop {
+            if Self::drain_signalfd_if_pending(self.signalfd) {
+                return Err(SupervisorError::Interrupted);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(SupervisorError::HandshakeTimeout);
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as libc::c_int;
+
+            let mut pfds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 4];
+            pfds[0] = libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            };
+            let mut nfds = 1usize;
+            let sfd_idx = if let Some(sfd) = self.signalfd {
+                let idx = nfds;
+                pfds[idx] = libc::pollfd {
+                    fd: sfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                nfds += 1;
+                Some(idx)
+            } else {
+                None
+            };
+            let pidfd_range = if let Some((pl, pw)) = pidfds {
+                let start = nfds;
+                pfds[nfds] = libc::pollfd {
+                    fd: pl,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                nfds += 1;
+                if pw != pl {
+                    pfds[nfds] = libc::pollfd {
+                        fd: pw,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    nfds += 1;
+                }
+                Some(start..nfds)
+            } else {
+                None
+            };
+
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, remaining_ms) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(SupervisorError::Io(err));
+            }
+            if ret == 0 {
+                return Err(SupervisorError::HandshakeTimeout);
+            }
+            if let Some(idx) = sfd_idx {
+                if (pfds[idx].revents & libc::POLLIN) != 0
+                    && Self::drain_signalfd_if_pending(self.signalfd)
+                {
+                    return Err(SupervisorError::Interrupted);
+                }
+            }
+            if pfds[0].revents != 0 {
+                return Ok(pfds[0].revents);
+            }
+            if let Some(range) = pidfd_range {
+                if range
+                    .into_iter()
+                    .any(|i| (pfds[i].revents & libc::POLLIN) != 0)
+                {
+                    let code = self.current_child_exit_code();
+                    return Err(SupervisorError::WorkerPrematureExit(code));
+                }
+            }
+        }
+    }
+
+    fn send_all_ipc_until(
+        &mut self,
+        fd: RawFd,
+        payload: &[u8],
+        deadline: Instant,
+        pidfds: Option<(RawFd, RawFd)>,
+    ) -> Result<(), SupervisorError> {
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            if Self::drain_signalfd_if_pending(self.signalfd) {
+                return Err(SupervisorError::Interrupted);
+            }
+            if Instant::now() >= deadline {
+                return Err(SupervisorError::HandshakeTimeout);
+            }
+
+            let written = unsafe {
+                libc::send(
+                    fd,
+                    payload[offset..].as_ptr() as *const libc::c_void,
+                    payload.len() - offset,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if written > 0 {
+                offset += written as usize;
+                continue;
+            }
+            if written == 0 {
+                return Err(SupervisorError::Ipc(IpcError::ConnectionClosed));
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK => {
+                    let _ = self.poll_ipc_fd_until(fd, libc::POLLOUT, deadline, pidfds)?;
+                }
+                Some(e) if e == libc::EPIPE || e == libc::ECONNRESET => {
+                    if let Some(ref mut child) = self.child {
+                        if let Ok(Some(status)) = child.try_wait() {
+                            return Err(SupervisorError::WorkerPrematureExit(status.code()));
+                        }
+                    }
+                    return Err(SupervisorError::Ipc(IpcError::ConnectionClosed));
+                }
+                _ => return Err(SupervisorError::Io(err)),
+            }
+        }
+        Ok(())
+    }
+
+    fn is_raw_pidfd_alive(raw_fd: RawFd) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: raw_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            pfd.revents = 0;
+            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ret < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return false;
+            }
+            return ret == 0;
+        }
+    }
+
+    fn nonblocking_child_exit_code(&mut self) -> Option<i32> {
+        self.child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+            .and_then(|s| s.code())
+    }
+
+    fn check_nonblocking_liveness(
+        &mut self,
+        pidfds: Option<(RawFd, RawFd)>,
+    ) -> Result<(), SupervisorError> {
+        if let Some(ref mut child) = self.child {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     return Err(SupervisorError::WorkerPrematureExit(status.code()));
@@ -1407,64 +1765,251 @@ impl WorkerSupervisor {
                 Ok(None) => {}
                 Err(e) => return Err(SupervisorError::Io(e)),
             }
+        }
+        if let Some((pl_fd, pw_fd)) = pidfds {
+            if !Self::is_raw_pidfd_alive(pl_fd) || !Self::is_raw_pidfd_alive(pw_fd) {
+                return Err(SupervisorError::WorkerPrematureExit(
+                    self.nonblocking_child_exit_code(),
+                ));
+            }
+        }
+        if let Some(ref pidfd_l) = self.launcher_pidfd {
+            if !is_pidfd_alive(pidfd_l).unwrap_or(false) {
+                return Err(SupervisorError::WorkerPrematureExit(
+                    self.nonblocking_child_exit_code(),
+                ));
+            }
+        }
+        if let Some(ref cw) = self.confined_worker {
+            if !is_pidfd_alive(&cw.worker_pidfd).unwrap_or(false) {
+                return Err(SupervisorError::WorkerPrematureExit(
+                    self.nonblocking_child_exit_code(),
+                ));
+            }
+        }
+        Ok(())
+    }
 
-            match read_worker_message(&mut reader) {
-                Ok(Some(WorkerToDaemonMessage::HandshakeResponse(HandshakeResponse {
-                    protocol_version,
-                    worker_version,
-                    status,
-                }))) => {
-                    if protocol_version != CURRENT_PROTOCOL_VERSION {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(SupervisorError::IncompatibleProtocolVersion {
-                            expected: CURRENT_PROTOCOL_VERSION,
-                            received: protocol_version,
-                        });
-                    }
-                    if status != HandshakeStatus::Ready {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(SupervisorError::HandshakeRejected(format!("{status:?}")));
-                    }
-                    break worker_version;
+    /// Executes the ADR-003 protocol handshake (`Handshake` -> `HandshakeResponse`) under a
+    /// single shared startup `deadline`, preserving partial frames across `WouldBlock` without sleep polling.
+    ///
+    /// Never terminates the child inline; callers invoke `cleanup_and_merge_error()` so the full
+    /// four-stage shutdown ladder reaps children and cleans up descriptors and cgroups uniformly.
+    fn perform_ipc_handshake_until(
+        &mut self,
+        daemon_stream: UnixStream,
+        deadline: Instant,
+        pidfds: Option<(RawFd, RawFd)>,
+    ) -> Result<String, SupervisorError> {
+        daemon_stream
+            .set_nonblocking(true)
+            .map_err(SupervisorError::Io)?;
+
+        let daemon_raw = daemon_stream.as_raw_fd();
+        let handshake_msg = DaemonToWorkerMessage::Handshake(Handshake::new("0.1.0"));
+        let mut payload = serde_json::to_vec(&handshake_msg)
+            .map_err(|e| SupervisorError::Ipc(IpcError::Serialization(e)))?;
+        payload.push(b'\n');
+
+        self.send_all_ipc_until(daemon_raw, &payload, deadline, pidfds)?;
+
+        let writer = daemon_stream.try_clone().map_err(SupervisorError::Io)?;
+        let mut reader = BufReader::new(daemon_stream);
+        let mut pending = Vec::new();
+
+        let version = loop {
+            if Self::drain_signalfd_if_pending(self.signalfd) {
+                return Err(SupervisorError::Interrupted);
+            }
+
+            let exited_status = if let Some(ref mut child) = self.child {
+                match child.try_wait() {
+                    Ok(Some(status)) => Some(status.code()),
+                    Ok(None) => None,
+                    Err(e) => return Err(SupervisorError::Io(e)),
                 }
-                Ok(Some(other)) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(SupervisorError::UnexpectedMessage(format!("{other:?}")));
+            } else {
+                None
+            };
+
+            if let Some(code) = exited_status {
+                // Child already exited: never return Ok(version); still inspect any complete
+                // buffered frame so protocol-error diagnostics (e.g. IncompatibleProtocolVersion,
+                // HandshakeRejected) are preserved before failing with WorkerPrematureExit.
+                match read_bounded_line_buffered(&mut reader, &mut pending, MAX_IPC_FRAME_SIZE) {
+                    Ok(Some(line)) => {
+                        return self.finish_ipc_handshake_frame(
+                            line,
+                            reader,
+                            writer,
+                            pidfds,
+                            Some(code),
+                        );
+                    }
+                    Ok(None) | Err(_) => {
+                        return Err(SupervisorError::WorkerPrematureExit(code));
+                    }
+                }
+            }
+
+            match read_bounded_line_buffered(&mut reader, &mut pending, MAX_IPC_FRAME_SIZE) {
+                Ok(Some(line)) => {
+                    break self.finish_ipc_handshake_frame(line, reader, writer, pidfds, None)?;
                 }
                 Ok(None) => {
-                    let status = child.try_wait().ok().flatten().and_then(|s| s.code());
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let status = self.current_child_exit_code();
                     return Err(SupervisorError::WorkerPrematureExit(status));
                 }
-                Err(IpcError::Io(ref e))
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    if start.elapsed() > timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(SupervisorError::HandshakeTimeout);
+                Err(IpcError::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let revents =
+                        self.poll_ipc_fd_until(daemon_raw, libc::POLLIN, deadline, pidfds)?;
+                    if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+                        continue;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(IpcError::Io(ref e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return Err(SupervisorError::Ipc(e));
                 }
             }
         };
 
-        let _ = writer.set_read_timeout(Some(self.config.socket_timeout));
-        let _ = writer.set_write_timeout(Some(self.config.socket_timeout));
-
-        self.reader = Some(reader);
-        self.writer = Some(writer);
         Ok(version)
+    }
+
+    fn finish_ipc_handshake_frame(
+        &mut self,
+        line: Vec<u8>,
+        reader: BufReader<UnixStream>,
+        writer: UnixStream,
+        pidfds: Option<(RawFd, RawFd)>,
+        exited_status: Option<Option<i32>>,
+    ) -> Result<String, SupervisorError> {
+        if !reader.buffer().is_empty() {
+            return Err(SupervisorError::UnexpectedMessage(
+                "unexpected extra IPC bytes after handshake response".to_string(),
+            ));
+        }
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(SupervisorError::UnexpectedMessage(
+                "empty handshake frame received".to_string(),
+            ));
+        }
+
+        // Nonblocking 1-byte peek on underlying socket to catch trailing frames queued
+        // separately in kernel buffer or immediate peer closure without consuming data.
+        let raw_fd = reader.get_ref().as_raw_fd();
+        loop {
+            let mut peek_byte = [0u8; 1];
+            let ret = unsafe {
+                libc::recv(
+                    raw_fd,
+                    peek_byte.as_mut_ptr() as *mut libc::c_void,
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if ret > 0 {
+                return Err(SupervisorError::UnexpectedMessage(
+                    "unexpected trailing IPC data queued in socket after handshake response"
+                        .to_string(),
+                ));
+            }
+            if ret == 0 {
+                // Only treat immediate peer EOF as fatal when not masking a protocol diagnostic.
+                // Parse the frame first below if we need diagnostics, then enforce peer closure!
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK => break,
+                _ => break,
+            }
+        }
+
+        let msg = match parse_worker_message_line(&line).map_err(SupervisorError::Ipc)? {
+            Some(m) => m,
+            None => {
+                return Err(SupervisorError::UnexpectedMessage(
+                    "empty handshake frame received".to_string(),
+                ));
+            }
+        };
+
+        match msg {
+            WorkerToDaemonMessage::HandshakeResponse(HandshakeResponse {
+                protocol_version,
+                worker_version,
+                status,
+            }) => {
+                if protocol_version != CURRENT_PROTOCOL_VERSION {
+                    return Err(SupervisorError::IncompatibleProtocolVersion {
+                        expected: CURRENT_PROTOCOL_VERSION,
+                        received: protocol_version,
+                    });
+                }
+                if status != HandshakeStatus::Ready {
+                    return Err(SupervisorError::HandshakeRejected(format!("{status:?}")));
+                }
+
+                // A valid Ready frame must NEVER promote readiness if the child/pidfd exited
+                // or the peer already closed the IPC socket.
+                if let Some(code) = exited_status {
+                    return Err(SupervisorError::WorkerPrematureExit(code));
+                }
+                self.check_nonblocking_liveness(pidfds)?;
+
+                // Re-confirm socket did not close or receive unexpected trailing bytes during liveness check.
+                loop {
+                    let mut peek_byte = [0u8; 1];
+                    let ret = unsafe {
+                        libc::recv(
+                            raw_fd,
+                            peek_byte.as_mut_ptr() as *mut libc::c_void,
+                            1,
+                            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if ret > 0 {
+                        return Err(SupervisorError::UnexpectedMessage(
+                            "unexpected trailing IPC data queued in socket after handshake response"
+                                .to_string(),
+                        ));
+                    }
+                    if ret == 0 {
+                        return Err(SupervisorError::WorkerPrematureExit(
+                            self.nonblocking_child_exit_code(),
+                        ));
+                    }
+                    let err = std::io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        Some(libc::EINTR) => continue,
+                        Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK => break,
+                        Some(e) if e == libc::ECONNRESET || e == libc::EPIPE => {
+                            return Err(SupervisorError::WorkerPrematureExit(
+                                self.nonblocking_child_exit_code(),
+                            ));
+                        }
+                        _ => return Err(SupervisorError::Io(err)),
+                    }
+                }
+
+                reader
+                    .get_ref()
+                    .set_nonblocking(false)
+                    .map_err(SupervisorError::Io)?;
+                let _ = writer.set_read_timeout(Some(self.config.socket_timeout));
+                let _ = writer.set_write_timeout(Some(self.config.socket_timeout));
+
+                self.reader = Some(reader);
+                self.writer = Some(writer);
+                Ok(worker_version)
+            }
+            other => Err(SupervisorError::UnexpectedMessage(format!("{other:?}"))),
+        }
     }
 
     fn has_pending_systemd_scopes(&self) -> bool {
@@ -1630,6 +2175,7 @@ impl WorkerSupervisor {
         self.launcher_pidfd = None;
         self.confined_worker = None;
         self.active_running_degraded = false;
+        self.last_seccomp_filters = None;
 
         self.retry_unresolved_cgroup_cleanups()
     }
@@ -1730,6 +2276,20 @@ impl WorkerSupervisor {
                 // Deterministic environmental/cgroup refusal must NOT consume crash-restart budget.
                 self.state = WorkerState::Degraded;
                 Err(self.cleanup_and_merge_error(SupervisorError::SandboxUnavailable(reason)))
+            }
+            Err(SupervisorError::BootstrapSealFailed(reason)) => {
+                // Security/protocol-invariant violation must degrade immediately without
+                // consuming ordinary crash-restart attempts or auto-retrying.
+                self.state = WorkerState::Degraded;
+                Err(self.cleanup_and_merge_error(SupervisorError::BootstrapSealFailed(reason)))
+            }
+            Err(SupervisorError::Interrupted) => {
+                // Signal cancellation must NOT consume crash-restart budget, must clean up partial
+                // startup state, and must terminate the supervisor to prevent further auto-restarts.
+                match self.shutdown() {
+                    Ok(()) => Err(SupervisorError::Interrupted),
+                    Err(cleanup_err) => Err(cleanup_err),
+                }
             }
             Err(SupervisorError::CgroupCleanupFailed {
                 generation,
@@ -3248,6 +3808,793 @@ mod tests {
             Err(SupervisorError::SandboxUnavailable(_))
         ));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_gate4b_build_launcher_command_production_vs_probe() {
+        let root = make_gate4a_temp_dir("cmd-builder");
+        let launcher = root.join("aurora-worker-launcher");
+        create_executable_file(&launcher, 0o755);
+        let bundle = root.join("bundle");
+        create_valid_five_file_bundle(&bundle);
+        let wd = root.join("wd");
+        fs::create_dir_all(&wd).unwrap();
+        let sb = root.join("sb");
+        fs::create_dir_all(&sb).unwrap();
+
+        // 1. Production mode uses `--mode production` + `--app-dir <resolved>`, never `working_dir`
+        let prod_cfg = SupervisorConfig::default()
+            .with_sandbox_mode(SandboxMode::Strict)
+            .with_app_dir(&bundle)
+            .with_working_dir(&wd)
+            .with_launcher_path(&launcher)
+            .with_signal_handling(false);
+        let prod_sup = WorkerSupervisor::new(prod_cfg);
+        let (prod_cmd, prod_is_probe) = prod_sup.build_launcher_command(&launcher, &sb).unwrap();
+        assert!(!prod_is_probe);
+        let prod_args: Vec<String> = prod_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(prod_args.windows(2).any(|w| w == ["--mode", "production"]));
+        assert!(prod_args
+            .windows(2)
+            .any(|w| w == ["--app-dir", bundle.to_string_lossy().as_ref()]));
+        assert!(prod_args.windows(2).any(|w| w == ["--sync-fd", "3"]));
+        assert!(prod_args.windows(2).any(|w| w == ["--cgroup-gate-fd", "4"]));
+        assert!(prod_args.windows(2).any(|w| w == ["--boot-ack-fd", "5"]));
+        assert!(prod_args.iter().any(|a| a == "--strict"));
+        assert!(!prod_args.iter().any(|a| a.contains("--test-probe")));
+
+        // 2. LauncherProbe uses `--mode launcher-probe` and explicit `app_dir` only
+        let probe_no_app_cfg = SupervisorConfig::default()
+            .with_sandbox_mode(SandboxMode::Permissive)
+            .with_working_dir(&wd)
+            .with_test_probe_harness(
+                PathBuf::from("/bin/true"),
+                vec!["phase3-harness".into(), "ready".into()],
+            )
+            .with_signal_handling(false);
+        let probe_sup = WorkerSupervisor::new(probe_no_app_cfg);
+        let (probe_cmd, probe_is_probe) = probe_sup.build_launcher_command(&launcher, &sb).unwrap();
+        assert!(probe_is_probe);
+        let probe_args: Vec<String> = probe_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(probe_args
+            .windows(2)
+            .any(|w| w == ["--mode", "launcher-probe"]));
+        assert!(!probe_args.iter().any(|a| a == "--app-dir"));
+        assert!(probe_args
+            .windows(2)
+            .any(|w| w == ["--test-probe-exe", "/bin/true"]));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_gate4b_ipc_handshake_single_write_fragmented_wouldblock_and_error_cases() {
+        use std::io::Read as _;
+
+        // 1. Single-write valid response restores blocking + socket_timeout (worker socket stays open)
+        {
+            let (daemon_s, mut worker_s) = UnixStream::pair().unwrap();
+            let cfg = SupervisorConfig::default()
+                .with_socket_timeout(Duration::from_millis(750))
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_signal_handling(false);
+            let mut sup = WorkerSupervisor::new(cfg);
+            let t = std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                let n = worker_s.read(&mut buf).unwrap();
+                assert!(n > 0);
+                let resp = serde_json::json!({
+                    "type": "handshake_response",
+                    "protocol_version": CURRENT_PROTOCOL_VERSION,
+                    "worker_version": "0.1.0-prod",
+                    "status": "ready"
+                });
+                worker_s.write_all(format!("{resp}\n").as_bytes()).unwrap();
+                let _ = worker_s.read(&mut buf);
+            });
+            let ver = sup
+                .perform_ipc_handshake_until(
+                    daemon_s,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(ver, "0.1.0-prod");
+            assert_eq!(
+                sup.writer.as_ref().unwrap().read_timeout().unwrap(),
+                Some(Duration::from_millis(750))
+            );
+            drop(sup);
+            t.join().unwrap();
+        }
+
+        // 2. Fragmented across writes with WouldBlock between them preserves buffer
+        {
+            let (daemon_s, mut worker_s) = UnixStream::pair().unwrap();
+            let cfg = SupervisorConfig::default()
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_signal_handling(false);
+            let mut sup = WorkerSupervisor::new(cfg);
+            let t = std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                let _ = worker_s.read(&mut buf).unwrap();
+                let resp = serde_json::json!({
+                    "type": "handshake_response",
+                    "protocol_version": CURRENT_PROTOCOL_VERSION,
+                    "worker_version": "0.1.0-frag",
+                    "status": "ready"
+                })
+                .to_string();
+                let mid = resp.len() / 2;
+                worker_s.write_all(&resp.as_bytes()[..mid]).unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+                worker_s.write_all(&resp.as_bytes()[mid..]).unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+                worker_s.write_all(b"\n").unwrap();
+                let _ = worker_s.read(&mut buf);
+            });
+            let ver = sup
+                .perform_ipc_handshake_until(
+                    daemon_s,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(ver, "0.1.0-frag");
+            drop(sup);
+            t.join().unwrap();
+        }
+
+        // 3. Malformed JSON, oversized frame, EOF mid-frame, extra trailing bytes, incompatible version, rejected status
+        for (label, payload, close_after, expected_check) in [
+            (
+                "malformed_json",
+                b"{not-valid-json\n".to_vec(),
+                false,
+                Box::new(|e: &SupervisorError| matches!(e, SupervisorError::Ipc(IpcError::Serialization(_))))
+                    as Box<dyn Fn(&SupervisorError) -> bool>,
+            ),
+            (
+                "oversized",
+                vec![b'a'; MAX_IPC_FRAME_SIZE + 8],
+                false,
+                Box::new(|e: &SupervisorError| matches!(e, SupervisorError::Ipc(IpcError::FrameTooLarge))),
+            ),
+            (
+                "eof_mid_frame",
+                b"{\"type\":\"handshake_response\"".to_vec(),
+                true,
+                Box::new(|e: &SupervisorError| matches!(e, SupervisorError::Ipc(IpcError::UnterminatedFrame))),
+            ),
+            (
+                "trailing_extra_frame",
+                format!(
+                    "{{\"type\":\"handshake_response\",\"protocol_version\":{},\"worker_version\":\"0.1.0\",\"status\":\"ready\"}}\n{{\"type\":\"extra\"}}\n",
+                    CURRENT_PROTOCOL_VERSION
+                )
+                .into_bytes(),
+                false,
+                Box::new(|e: &SupervisorError| matches!(e, SupervisorError::UnexpectedMessage(_))),
+            ),
+            (
+                "incompatible_version",
+                format!(
+                    "{{\"type\":\"handshake_response\",\"protocol_version\":{},\"worker_version\":\"0.1.0\",\"status\":\"ready\"}}\n",
+                    CURRENT_PROTOCOL_VERSION + 99
+                )
+                .into_bytes(),
+                false,
+                Box::new(|e: &SupervisorError| {
+                    matches!(e, SupervisorError::IncompatibleProtocolVersion { .. })
+                }),
+            ),
+            (
+                "rejected_status",
+                format!(
+                    "{{\"type\":\"handshake_response\",\"protocol_version\":{},\"worker_version\":\"0.1.0\",\"status\":\"incompatible_version\"}}\n",
+                    CURRENT_PROTOCOL_VERSION
+                )
+                .into_bytes(),
+                false,
+                Box::new(|e: &SupervisorError| matches!(e, SupervisorError::HandshakeRejected(_))),
+            ),
+        ] {
+            let (daemon_s, mut worker_s) = UnixStream::pair().unwrap();
+            let cfg = SupervisorConfig::default()
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_signal_handling(false);
+            let mut sup = WorkerSupervisor::new(cfg);
+            let t = std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                let _ = worker_s.read(&mut buf);
+                let _ = worker_s.write_all(&payload);
+                if !close_after {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let err = sup
+                .perform_ipc_handshake_until(
+                    daemon_s,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                )
+                .unwrap_err();
+            t.join().unwrap();
+            assert!(expected_check(&err), "case {label} got unexpected error: {err:?}");
+            assert_ne!(sup.state(), WorkerState::Ready);
+        }
+
+        // 4. Handshake timeout
+        {
+            let (daemon_s, _worker_s) = UnixStream::pair().unwrap();
+            let cfg = SupervisorConfig::default()
+                .with_handshake_timeout(Duration::from_millis(50))
+                .with_signal_handling(false);
+            let mut sup = WorkerSupervisor::new(cfg);
+            let err = sup
+                .perform_ipc_handshake_until(
+                    daemon_s,
+                    Instant::now() + Duration::from_millis(50),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, SupervisorError::HandshakeTimeout),
+                "got {err:?}"
+            );
+        }
+
+        // 5. Cancellation via signalfd
+        {
+            let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGUSR2);
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
+                    0
+                );
+            }
+            let sfd_raw =
+                unsafe { libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
+            assert!(sfd_raw >= 0);
+
+            let (daemon_s, _worker_s) = UnixStream::pair().unwrap();
+            let cfg = SupervisorConfig::default()
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_signal_handling(false);
+            let mut sup = WorkerSupervisor::new(cfg);
+            sup.signalfd = Some(sfd_raw);
+            let _ = unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGUSR2) };
+
+            let err = sup
+                .perform_ipc_handshake_until(
+                    daemon_s,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                )
+                .unwrap_err();
+            assert!(matches!(err, SupervisorError::Interrupted), "got {err:?}");
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+            }
+        }
+    }
+
+    #[test]
+    fn test_gate4b_readiness_invariant_and_recovery_budget_classification() {
+        let root = make_gate4a_temp_dir("gate4b-recovery");
+        let bundle = root.join("bundle");
+        create_valid_five_file_bundle(&bundle);
+        let launcher_script = root.join("stub-launcher.py");
+
+        // Stub Python launcher executing FD4 gate -> FD3 WORKER_FORKED/SANDBOX_READY -> EOF,
+        // while the forked `/usr/bin/python3` worker writes FD5 token according to env var
+        // `AURORA_STUB_MODE` (`bad_fd5_token` | `unsealed_pre_check` | `premature_exit` | `hang_ipc`).
+        let py_launcher = r#"#!/usr/bin/python3
+import os, struct, subprocess, sys, time
+
+os.read(4, 1)
+os.close(4)
+mode = os.environ.get("AURORA_STUB_MODE", "bad_fd5_token")
+
+worker_code = """
+import os, sys, time
+mode = sys.argv[1]
+if mode == "bad_fd5_token":
+    os.write(5, b"\\x03")
+    time.sleep(0.2)
+elif mode == "unsealed_pre_check":
+    # Sends valid 0x01 while dumpable=1, NoNewPrivs=0, Seccomp=0 -> supervisor Event 2c must fail closed with BootstrapSealFailed and NEVER send 0x02
+    os.write(5, b"\\x01")
+    data = os.read(5, 1)
+    if data:
+        sys.exit(99)
+    sys.exit(0)
+elif mode == "premature_exit":
+    sys.exit(17)
+elif mode == "hang_ipc":
+    # Wait after 0x01; only reached if unsealed wasn't caught
+    os.write(5, b"\\x01")
+    time.sleep(2)
+"""
+
+if mode == "unsealed_pre_check":
+    # Launches a non-approved binary (/bin/bash) sending 0x01 on FD 5 -> supervisor Event 2c
+    # must fail closed with BootstrapSealFailed regardless of outer container Seccomp/NoNewPrivs
+    # inheritance and NEVER send 0x02.
+    p = subprocess.Popen(
+        ["/bin/bash", "-c", r"printf '\x01' >&5; IFS= read -r -n 1 <&5 && exit 99; sleep 0.3"],
+        pass_fds=(0, 2, 5),
+        close_fds=True,
+    )
+else:
+    p = subprocess.Popen(
+        ["/usr/bin/python3", "-c", worker_code, mode],
+        pass_fds=(0, 2, 5),
+        close_fds=True,
+    )
+os.close(0)
+os.close(5)
+
+def send_frame(t, payload):
+    hdr = struct.pack(">2sBBHH", b"AS", 1, t, len(payload), 0)
+    os.write(3, hdr + payload)
+
+send_frame(1, struct.pack(">I", p.pid))
+send_frame(2, struct.pack(">II", 0, 4))
+os.close(3)
+rc = p.wait()
+sys.exit(rc if rc >= 0 else 1)
+"#;
+        fs::write(&launcher_script, py_launcher).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&launcher_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_cfg = |tag: &str| {
+            SupervisorConfig::default()
+                .with_sandbox_mode(SandboxMode::Permissive)
+                .with_launcher_path(&launcher_script)
+                .with_app_dir(&bundle)
+                .with_socket_path(root.join(format!("{tag}.sock")))
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_restart_backoff_base(Duration::from_millis(1))
+                .with_signal_handling(false)
+        };
+
+        // Hold env var changes under a simple mutex-free serial block in this single test:
+        // 1. Wrong FD5 token on start() -> BootstrapSealFailed, never Ready, child reaped
+        std::env::set_var("AURORA_STUB_MODE", "bad_fd5_token");
+        let mut sup_bad = WorkerSupervisor::new(make_cfg("bad-fd5"));
+        let err_bad = sup_bad.start().unwrap_err();
+        assert!(
+            matches!(err_bad, SupervisorError::BootstrapSealFailed(_)),
+            "Expected BootstrapSealFailed, got {err_bad:?}"
+        );
+        assert_eq!(sup_bad.state(), WorkerState::Terminated);
+        assert_ne!(sup_bad.state(), WorkerState::Ready);
+        assert!(!sup_bad.is_stderr_thread_active());
+
+        // 2. Live Event 2c verification failure (`NoNewPrivs=0, Seccomp=0` on real /usr/bin/python3 worker)
+        //    -> BootstrapSealFailed on start(), and immediate Degraded without burning restart budget during recovery!
+        std::env::set_var("AURORA_STUB_MODE", "unsealed_pre_check");
+        let mut sup_unsealed = WorkerSupervisor::new(make_cfg("unsealed"));
+        let err_unsealed = sup_unsealed.start().unwrap_err();
+        assert!(
+            matches!(err_unsealed, SupervisorError::BootstrapSealFailed(_)),
+            "Expected BootstrapSealFailed from live Event 2c check, got {err_unsealed:?}"
+        );
+        assert_eq!(sup_unsealed.state(), WorkerState::Terminated);
+
+        // Simulate active turn crash -> Recovering -> lazy restart hits BootstrapSealFailed -> immediate Degraded, consecutive_restarts stays 0!
+        let mut sup_rec_seal = WorkerSupervisor::new(make_cfg("rec-seal"));
+        sup_rec_seal.state = WorkerState::Recovering;
+        sup_rec_seal.consecutive_restarts = 0;
+        let caller = CallerIdentity::principal("tester");
+        let rec_err = sup_rec_seal
+            .execute_turn(&caller, "never-replay")
+            .unwrap_err();
+        assert!(
+            matches!(rec_err, SupervisorError::BootstrapSealFailed(_)),
+            "Expected BootstrapSealFailed during recovery, got {rec_err:?}"
+        );
+        assert_eq!(sup_rec_seal.state(), WorkerState::Degraded);
+        assert_eq!(sup_rec_seal.consecutive_restarts(), 0);
+
+        // 3. Transient bootstrap exit consumes 1 attempt and caps at 3 (no auto-replay of interrupted turn)
+        std::env::set_var("AURORA_STUB_MODE", "premature_exit");
+        let mut sup_transient = WorkerSupervisor::new(make_cfg("transient"));
+        sup_transient.state = WorkerState::Recovering;
+        for expected_attempt in 1..=3 {
+            let err = sup_transient
+                .execute_turn(&caller, "no-replay")
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    SupervisorError::WorkerPrematureExit(Some(17))
+                        | SupervisorError::LauncherSyncFailed(_)
+                ),
+                "Attempt {expected_attempt} expected transient failure, got {err:?}"
+            );
+            assert_eq!(sup_transient.consecutive_restarts(), expected_attempt);
+            if expected_attempt < 3 {
+                assert_eq!(sup_transient.state(), WorkerState::Recovering);
+            } else {
+                assert_eq!(sup_transient.state(), WorkerState::Degraded);
+            }
+        }
+        assert!(matches!(
+            sup_transient.execute_turn(&caller, "after-degraded"),
+            Err(SupervisorError::WorkerRestartLimitExceeded)
+        ));
+
+        std::env::remove_var("AURORA_STUB_MODE");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_gate4b_corrective_dead_child_and_pidfd_never_mark_ready() {
+        use std::io::Read as _;
+
+        // 1. Valid Ready frame followed by immediate worker socket closure -> WorkerPrematureExit
+        {
+            let (daemon_s, mut worker_s) = UnixStream::pair().unwrap();
+            let cfg = SupervisorConfig::default()
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_signal_handling(false);
+            let mut sup = WorkerSupervisor::new(cfg);
+            let t = std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                let _ = worker_s.read(&mut buf).unwrap();
+                let resp = serde_json::json!({
+                    "type": "handshake_response",
+                    "protocol_version": CURRENT_PROTOCOL_VERSION,
+                    "worker_version": "0.1.0-die",
+                    "status": "ready"
+                });
+                worker_s.write_all(format!("{resp}\n").as_bytes()).unwrap();
+                drop(worker_s);
+            });
+            std::thread::sleep(Duration::from_millis(10));
+            let err = sup
+                .perform_ipc_handshake_until(
+                    daemon_s,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                )
+                .unwrap_err();
+            t.join().unwrap();
+            assert!(
+                matches!(err, SupervisorError::WorkerPrematureExit(_)),
+                "Expected WorkerPrematureExit after immediate socket close, got {err:?}"
+            );
+            assert_ne!(sup.state(), WorkerState::Ready);
+            assert!(sup.reader.is_none());
+        }
+
+        // 2. Real child process sends valid Ready frame and exits BEFORE `perform_ipc_handshake_until`
+        //    inspects it (synchronized via `pidfd` so `child` has definitely exited `42` while `Ready`
+        //    is sitting in the socket buffer) -> MUST fail `WorkerPrematureExit(Some(42))`, never Ready.
+        {
+            let (daemon_s, worker_s) = UnixStream::pair().unwrap();
+            let child = Command::new("/usr/bin/python3")
+                .arg("-c")
+                .arg("import json, os, sys; os.write(0, (json.dumps({'type':'handshake_response','protocol_version':1,'worker_version':'0.1.0','status':'ready'}) + '\\n').encode()); sys.exit(42)")
+                .stdin(Stdio::from(OwnedFd::from(worker_s)))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let child_pidfd = pidfd_open(child.id()).unwrap();
+            let mut pfd = libc::pollfd {
+                fd: child_pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pret = unsafe { libc::poll(&mut pfd, 1, 2000) };
+            assert!(pret > 0, "expected real child to exit within 2s");
+
+            let cfg = SupervisorConfig::default()
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_signal_handling(false);
+            let mut sup = WorkerSupervisor::new(cfg);
+            sup.child = Some(child);
+            let err = sup
+                .perform_ipc_handshake_until(
+                    daemon_s,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, SupervisorError::WorkerPrematureExit(Some(42))),
+                "Exited child with buffered Ready must fail WorkerPrematureExit(Some(42)), got {err:?}"
+            );
+            assert_ne!(sup.state(), WorkerState::Ready);
+            assert!(sup.reader.is_none());
+        }
+
+        // 3. Real exited child buffering Ready before `perform_ipc_handshake_until` is called directly:
+        //    must NEVER return Ok(version), and a child buffering IncompatibleVersion/HandshakeRejected preserves diagnostics.
+        {
+            let (daemon_s, worker_s) = UnixStream::pair().unwrap();
+            let mut exited_child = Command::new("/usr/bin/python3")
+                .arg("-c")
+                .arg("import json, os, sys; os.read(0, 4096); os.write(0, (json.dumps({'type':'handshake_response','protocol_version':1,'worker_version':'0.1.0','status':'ready'}) + '\\n').encode()); sys.exit(23)")
+                .stdin(Stdio::from(OwnedFd::from(worker_s)))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+
+            // Force Ready response to land in socket buffer and child to exit BEFORE handshake check runs
+            let mut hs =
+                serde_json::to_vec(&DaemonToWorkerMessage::Handshake(Handshake::new("0.1.0")))
+                    .unwrap();
+            hs.push(b'\n');
+            let mut raw_w = daemon_s.try_clone().unwrap();
+            raw_w.write_all(&hs).unwrap();
+            // Wait up to 1s for child exit so try_wait() is guaranteed Ok(Some(23))
+            let start = Instant::now();
+            while exited_child.try_wait().unwrap().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Wait briefly for kernel close/flush then invoke finish_ipc_handshake_frame directly with buffered Ready
+            let cfg = SupervisorConfig::default()
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_signal_handling(false);
+            let mut sup = WorkerSupervisor::new(cfg);
+            sup.child = Some(exited_child);
+            let writer = daemon_s.try_clone().unwrap();
+            let mut reader = BufReader::new(daemon_s);
+            let mut line = Vec::new();
+            std::io::BufRead::read_until(&mut reader, b'\n', &mut line).unwrap();
+            let err = sup
+                .finish_ipc_handshake_frame(line, reader, writer, None, Some(Some(23)))
+                .unwrap_err();
+            assert!(
+                matches!(err, SupervisorError::WorkerPrematureExit(Some(23))),
+                "Exited child with buffered Ready must return WorkerPrematureExit(Some(23)), got {err:?}"
+            );
+            assert!(sup.reader.is_none());
+
+            // Now confirm buffered HandshakeRejected diagnostic IS preserved even when child exited
+            let root = make_gate4a_temp_dir("dead-rejected");
+            let cfg_rej = SupervisorConfig::default()
+                .with_sandbox_mode(SandboxMode::Permissive)
+                .with_socket_path(root.join("rej.sock"))
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_signal_handling(false)
+                .with_test_legacy_worker_command(vec![
+                    "/usr/bin/python3".to_string(),
+                    "-c".to_string(),
+                    "import json, os, sys; os.read(0, 4096); os.write(0, (json.dumps({'type':'handshake_response','protocol_version':1,'worker_version':'0.1.0','status':'incompatible_version'}) + '\\n').encode()); sys.exit(1)".to_string(),
+                ]);
+            let mut sup_rej = WorkerSupervisor::new(cfg_rej);
+            let err_rej = sup_rej.start().unwrap_err();
+            assert!(
+                matches!(err_rej, SupervisorError::HandshakeRejected(_)),
+                "Expected preserved HandshakeRejected diagnostic, got {err_rej:?}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 4. Worker pidfd dies while awaiting response OR right before final readiness boundary
+        //    even while socket stays open -> WorkerPrematureExit, never Ready.
+        {
+            let mut dead_worker = Command::new("/bin/true").spawn().unwrap();
+            let dead_pidfd = pidfd_open(dead_worker.id()).unwrap();
+            let _ = dead_worker.wait();
+            let self_pidfd = pidfd_open(std::process::id()).unwrap();
+
+            // 4a: Detected during wait
+            let (daemon_s, mut worker_s) = UnixStream::pair().unwrap();
+            let cfg = SupervisorConfig::default()
+                .with_handshake_timeout(Duration::from_secs(2))
+                .with_signal_handling(false);
+            let mut sup = WorkerSupervisor::new(cfg);
+            let t = std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                let _ = worker_s.read(&mut buf);
+                let _ = worker_s.read(&mut buf);
+            });
+            let err = sup
+                .perform_ipc_handshake_until(
+                    daemon_s,
+                    Instant::now() + Duration::from_secs(2),
+                    Some((self_pidfd.as_raw_fd(), dead_pidfd.as_raw_fd())),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, SupervisorError::WorkerPrematureExit(_)),
+                "Dead worker pidfd during wait must fail WorkerPrematureExit, got {err:?}"
+            );
+            assert!(sup.reader.is_none());
+            drop(sup);
+            t.join().unwrap();
+
+            // 4b: Valid Ready already queued in socket when check_nonblocking_liveness sees dead pidfd
+            let (daemon_s2, mut worker_s2) = UnixStream::pair().unwrap();
+            let resp = serde_json::json!({
+                "type": "handshake_response",
+                "protocol_version": CURRENT_PROTOCOL_VERSION,
+                "worker_version": "0.1.0",
+                "status": "ready"
+            });
+            worker_s2.write_all(format!("{resp}\n").as_bytes()).unwrap();
+            let mut sup2 = WorkerSupervisor::new(
+                SupervisorConfig::default()
+                    .with_handshake_timeout(Duration::from_secs(2))
+                    .with_signal_handling(false),
+            );
+            let err2 = sup2
+                .perform_ipc_handshake_until(
+                    daemon_s2,
+                    Instant::now() + Duration::from_secs(2),
+                    Some((self_pidfd.as_raw_fd(), dead_pidfd.as_raw_fd())),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err2, SupervisorError::WorkerPrematureExit(_)),
+                "Dead worker pidfd with queued Ready must fail WorkerPrematureExit before Ready, got {err2:?}"
+            );
+            assert!(sup2.reader.is_none());
+            drop(worker_s2);
+        }
+    }
+
+    #[test]
+    fn test_gate4b_corrective_separate_kernel_buffered_trailing_ipc_frame() {
+        use std::io::Read as _;
+
+        let (daemon_s, mut worker_s) = UnixStream::pair().unwrap();
+        let cfg = SupervisorConfig::default()
+            .with_handshake_timeout(Duration::from_secs(2))
+            .with_signal_handling(false);
+        let mut sup = WorkerSupervisor::new(cfg);
+
+        // Send valid Ready frame, then a separate second write queued right behind it.
+        let t = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let _ = worker_s.read(&mut buf).unwrap();
+            let ready = serde_json::json!({
+                "type": "handshake_response",
+                "protocol_version": CURRENT_PROTOCOL_VERSION,
+                "worker_version": "0.1.0",
+                "status": "ready"
+            });
+            let extra = serde_json::json!({
+                "type": "complete_turn",
+                "protocol_version": CURRENT_PROTOCOL_VERSION,
+                "turn_id": "smuggled",
+                "final_response": "smuggled"
+            });
+            worker_s.write_all(format!("{ready}\n").as_bytes()).unwrap();
+            worker_s.write_all(format!("{extra}\n").as_bytes()).unwrap();
+            worker_s.flush().unwrap();
+            let _ = worker_s.read(&mut buf);
+        });
+
+        let err = sup
+            .perform_ipc_handshake_until(daemon_s, Instant::now() + Duration::from_secs(2), None)
+            .unwrap_err();
+        // Either BufReader::buffer() or MSG_PEEK catches it -> both return UnexpectedMessage
+        assert!(
+            matches!(err, SupervisorError::UnexpectedMessage(_)),
+            "Expected UnexpectedMessage on queued trailing frame, got {err:?}"
+        );
+        assert!(sup.reader.is_none());
+        assert_ne!(sup.state(), WorkerState::Ready);
+        drop(sup);
+        t.join().unwrap();
+
+        // Also test the exact two-separate-recv kernel-buffer boundary deterministically using
+        // `finish_ipc_handshake_frame` after reading ONLY frame 1 with an unbuffered read or exact-size line.
+        let (daemon2, mut worker2) = UnixStream::pair().unwrap();
+        let cfg2 = SupervisorConfig::default().with_signal_handling(false);
+        let mut sup2 = WorkerSupervisor::new(cfg2);
+        let line1 = format!(
+            "{{\"type\":\"handshake_response\",\"protocol_version\":{CURRENT_PROTOCOL_VERSION},\"worker_version\":\"0.1.0\",\"status\":\"ready\"}}\n"
+        );
+        let line2 = "{\"type\":\"extra\"}\n";
+        // Write only line1 first, read it into `reader2` with exact BufReader capacity == line1.len()
+        // so BufReader::buffer() is 100% EMPTY; THEN write line2 into kernel socket before calling finish_ipc_handshake_frame!
+        worker2.write_all(line1.as_bytes()).unwrap();
+        let writer2 = daemon2.try_clone().unwrap();
+        let mut reader2 = BufReader::with_capacity(line1.len(), daemon2);
+        let mut pending2 = Vec::new();
+        let extracted = read_bounded_line_buffered(&mut reader2, &mut pending2, MAX_IPC_FRAME_SIZE)
+            .unwrap()
+            .unwrap();
+        assert!(
+            reader2.buffer().is_empty(),
+            "BufReader buffer must be empty to specifically exercise MSG_PEEK"
+        );
+        worker2.write_all(line2.as_bytes()).unwrap();
+        let err2 = sup2
+            .finish_ipc_handshake_frame(extracted, reader2, writer2, None, None)
+            .unwrap_err();
+        assert!(
+            matches!(err2, SupervisorError::UnexpectedMessage(ref m) if m.contains("queued in socket")),
+            "MSG_PEEK must reject separately queued kernel frame, got {err2:?}"
+        );
+        assert!(sup2.reader.is_none());
+        assert_ne!(sup2.state(), WorkerState::Ready);
+    }
+
+    #[test]
+    fn test_gate4b_corrective_interrupted_lazy_restart_preserves_budget() {
+        let root = make_gate4a_temp_dir("interrupted-recovery");
+        let bundle = root.join("bundle");
+        create_valid_five_file_bundle(&bundle);
+        let launcher_script = root.join("sleep-launcher.py");
+        fs::write(
+            &launcher_script,
+            "#!/usr/bin/python3\nimport os, time\nos.read(4, 1)\ntime.sleep(5)\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&launcher_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGUSR2);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
+                0
+            );
+        }
+        let sfd_raw = unsafe { libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
+        assert!(sfd_raw >= 0);
+
+        let cfg = SupervisorConfig::default()
+            .with_sandbox_mode(SandboxMode::Permissive)
+            .with_launcher_path(&launcher_script)
+            .with_app_dir(&bundle)
+            .with_socket_path(root.join("int.sock"))
+            .with_handshake_timeout(Duration::from_secs(2))
+            .with_restart_backoff_base(Duration::from_millis(1))
+            .with_signal_handling(false);
+        let mut sup = WorkerSupervisor::new(cfg);
+        sup.signalfd = Some(sfd_raw);
+        sup.state = WorkerState::Recovering;
+        sup.consecutive_restarts = 1;
+
+        // Arm pending SIGUSR2 so startup in perform_lazy_restart() observes Interrupted on FD 3 wait
+        let _ = unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGUSR2) };
+
+        let caller = CallerIdentity::principal("tester");
+        let err = sup.execute_turn(&caller, "cancel-recovery").unwrap_err();
+        assert!(
+            matches!(err, SupervisorError::Interrupted),
+            "Expected Interrupted, got {err:?}"
+        );
+        // Must NOT increment consecutive_restarts, must NOT mark Ready, must clean up & terminate
+        assert_eq!(sup.consecutive_restarts(), 1);
+        assert_eq!(sup.state(), WorkerState::Terminated);
+        assert_ne!(sup.state(), WorkerState::Ready);
+        assert!(!sup.is_stderr_thread_active());
+        assert!(sup.signalfd.is_none());
+
+        // Subsequent call must fail cleanly with DaemonShuttingDown without spawning another replacement
+        assert!(matches!(
+            sup.execute_turn(&caller, "no-further-restart"),
+            Err(SupervisorError::DaemonShuttingDown)
+        ));
+
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

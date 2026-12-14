@@ -1,10 +1,10 @@
 # Milestone 10c Plan: Sandbox Implementation
 
 * **Plan Status:** Approved
-* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 In Progress (Gates 0–3 & Gate 4a Complete and Accepted 2026-12-11; Gate 4b Not Started)
-* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Within Phase 4, Gates 0–3 are complete and Gate 3 is formally accepted (2026-12-11), and Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher preflight validation, and `--app-dir` CLI wiring) is formally accepted (2026-12-11 on baseline `8dfb809c47d9b6fb451561ed6ebffad8bd28c6a2` with Gate 4a working-tree changes). Gate 4b (`--mode production` launch, bidirectional FD 5 seal barrier, shared `handshake_timeout`, and `m10c_end_to_end_sandbox_tests.rs`) has **not** started.
+* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 In Progress (Gates 0–3, Gate 4a, & Gate 4b Complete and Accepted; Gate 4c Not Started)
+* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Within Phase 4, Gates 0–3 are complete and Gate 3 is formally accepted (2026-12-11), Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher preflight validation, and `--app-dir` CLI wiring) is formally accepted (2026-12-11 on baseline `8dfb809c47d9b6fb451561ed6ebffad8bd28c6a2` with Gate 4a working-tree changes), and Gate 4b (`WorkerSupervisor` production `--mode production` launch, bidirectional FD 5 sealing barrier, Event 2c/3c checks, shared `handshake_timeout`, buffered IPC handshake, and corrective readiness hardening) is formally accepted (**2026-12-14** on baseline `83197c0bb2a55b1dfdb2c72b97c0f457c6784d9a` with Gate 4b working-tree changes). **Gate 4c** (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs` and live end-to-end production sandbox verification) has **not** started.
 * **Date:** 2026-11-23
-* **Last Updated:** 2026-12-11
+* **Last Updated:** 2026-12-14
 * **Authoritative Architecture Context:**
   - [ADR-001: Core Daemon Language, Initial Worker Runtime, and Process Boundary](../../decisions/0001-core-daemon-and-worker-runtime-architecture.md)
   - [ADR-002: Capability and Permission Architecture](../../decisions/0002-capability-and-permission-architecture.md)
@@ -585,7 +585,36 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
   - Effective-UID executable permission semantics (`libc::access(X_OK)` vs `faccessat(..., AT_EACCESS)` if `ruid != euid`).
   - CLI diagnostic and test-coverage refinements (rejecting/diagnosing flag-like values such as `--app-dir --permissive`, plus explicit unit assertions for symlinked `worker/`, non-regular entries in `worker/`, and direct `WorkerSupervisor::resolve_app_dir()` wrapper checks).
   - Documented last-value-wins duplicate `--app-dir` convention in `crates/aurora-ai/src/main.rs` (consistent with existing `aurora-ai` CLI flags; `aurora-worker-launcher` receives at most one `--app-dir`).
-* **Gate 4b Transition Status:** **Gate 4b has NOT started.** Production `--mode production` invocation, bidirectional `UnixStream::pair()` FD 5 seal barrier, Event 2c/3c verification, shared `handshake_timeout` deadline, and `crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs` remain unstarted pending separate authorization.
+* **Gate 4b Transition Status:** Gate 4b (`--mode production` invocation, bidirectional `UnixStream::pair()` FD 5 seal barrier, Event 2c/3c verification, shared `handshake_timeout` deadline, and buffered IPC handshake) was subsequently completed and formally accepted on **2026-12-14** (see Section 6.0b below).
+
+### 6.0b Gate 4b Formal Acceptance Record (14 December 2026)
+
+* **Status:** **ACCEPTED** (**M10c Phase 4 Gate 4b — Production Launcher Integration, FD5 Sealing Barrier, and Shared Startup Deadline**)
+* **Acceptance Date:** 2026-12-14 (December 14, 2026)
+* **Acceptance Baseline:** `83197c0bb2a55b1dfdb2c72b97c0f457c6784d9a`, with the Gate 4b implementation and corrective patch (`crates/aurora-ai/src/ipc.rs`, `crates/aurora-ai/src/supervisor.rs`, `crates/aurora-ai/src/sync_client.rs`) present in the working tree.
+* **Audit Basis:** Formally accepted based on the final independent, read-only corrective audit conducted on **December 14, 2026** (**Verdict: PASS**, 0 Critical, 0 High, 0 Medium defects).
+* **Verified Functionality:**
+  - Explicit production launcher invocation (`--mode production`, fixed `--sync-fd 3`, `--cgroup-gate-fd 4`, `--boot-ack-fd 5`, no test flags, while preserving `LauncherProbe` and `LegacyUnconfinedCommand` separately).
+  - Correct production application-bundle resolution via Gate 4a `resolve_app_dir()` with no `SupervisorConfig::working_dir` fallback.
+  - Bidirectional FD 5 `UnixStream::pair()` transport staged above FD 9 with `O_CLOEXEC`, closing daemon endpoints cleanly in `pre_exec` and child endpoints in parent after `spawn()`.
+  - Exact FD 5 `BOOT_PRE_SEAL_READY (0x01)` $\to$ `BOOT_RELEASE_SEAL (0x02)` (`MSG_NOSIGNAL`) $\to$ `BOOT_ACK_SEALED (0x03)` $\to$ clean `0`-byte EOF sealing protocol, rejecting premature EOF, wrong/pipelined/duplicated tokens, and trailing data.
+  - Event 2c pre-seal verification (between `0x01` and `0x02`, while `dumpable == 1`) covering live `pidfd_l`/`pidfd_w`, `starttime_w`, `fdinfo`, `PPid == Pl`, `NoNewPrivs == 1`, `Seccomp == 2`, `/proc/<Pw>/exe` `(dev, ino)` identity, cgroup membership, and mandatory `Seccomp_filters` baseline capture.
+  - Event 3c independent post-seal verification (after `0x03` and clean FD 5 EOF) confirming live identity, `NoNewPrivs == 1`, `Seccomp == 2`, and `Seccomp_filters_after >= Seccomp_filters_before + 1`, failing closed if `Seccomp_filters` is missing or inaccessible.
+  - Single shared `handshake_timeout` deadline initialized after FD 4 gate release and threaded through FD 3 sync, Event 2c / FD 5 / Event 3c, and FD 0 IPC handshake.
+  - Correct IPC partial-frame buffering across `WouldBlock` / `Interrupted` (`read_bounded_line_buffered()`, preserving the 512 KiB bound) and rejection of buffered or kernel-queued trailing data (`MSG_PEEK | MSG_DONTWAIT`).
+  - Strict readiness invariant: exited, reaped, or unsealed workers never transition to `WorkerState::Ready`.
+  - Accurate failure classification separating transient worker exits (`BootTransientFailure` / `WorkerPrematureExit`, retry budget capped at 3) from non-retryable security-invariant violations (`BootstrapSealFailed`, immediate `Degraded` during recovery without burning crash-restart attempts).
+  - Zero restart-budget consumption and clean termination/cleanup on startup cancellation (`SupervisorError::Interrupted`).
+  - Existing M9 no-replay rules and four-stage shutdown/cleanup guarantees preserved (`cleanup_active_worker()`, uniform `pidfd_open()` failure cleanup, bounded 100ms failure-path `wait_short_exit_code()`).
+* **Verification Evidence:**
+  - **`aurora-ai` Test Suite:** **236 passed, 0 failed, 2 ignored** (`210 passed` in sandboxed suites + `26 passed, 2 ignored` in namespace-dependent suites with host permissions; both ignored tests are pre-existing host-only VM tests `test_host_live_delegated_subtree_containment_and_cleanup` and `test_host_live_systemd_strict_scope_and_limits_enforcement`).
+  - **Python Worker & Bootstrap Suite (`make -C worker test`):** **51 passed, 0 failed, 1 expected environment-dependent skip** (`test_apply_stage2_seal_fails_closed_without_no_new_privs` skipped because host container sandbox already enforces `PR_GET_NO_NEW_PRIVS == 1`).
+  - **Final Independent Audit Focused Run:** **4 passed, 0 failed** (`test_gate4b_corrective_dead_child_and_pidfd_never_mark_ready`, `test_gate4b_corrective_interrupted_lazy_restart_preserves_budget`, `test_gate4b_corrective_separate_kernel_buffered_trailing_ipc_frame`, `test_event_2c_and_3c_process_exit_races_vs_live_identity_mismatch`).
+  - **Static & Hygiene Checks:** `cargo clippy -p aurora-ai --all-targets -- -D warnings` passed (**0 warnings**); `rustfmt --edition 2021 --check` on `ipc.rs`, `supervisor.rs`, and `sync_client.rs` passed; `git diff --check` passed.
+* **Non-Blocking Follow-Up Hardening (Low Observations):**
+  - `pidfd` polling errors (`poll(2)` returning `Err`) should eventually propagate as inspection/I/O failures rather than being collapsed via `.unwrap_or(false)` into confirmed process death.
+  - Additional full-path process-exit race coverage across Event 2c/3c public entry points and full recovery-path end-to-end signal cancellation may be worthwhile.
+* **Gate 4c Scope & Transition Status:** Live end-to-end production sandbox verification (`aurora-worker-launcher --mode production` $\to$ `worker/bootstrap.py` $\to$ `aurora_seal.so` $\to$ `worker.main` under live namespaces, Landlock, Seccomp Stage 1 & 2, and cgroup v2) remains **Gate 4c's responsibility**. **Gate 4c has NOT started** (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs` does not exist).
 
 ### 6.1 Objectives
 1. **Implement Isolated Python Interpreter Invocation & Canonical Bundle Deployment**:
