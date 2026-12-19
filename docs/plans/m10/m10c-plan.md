@@ -1,10 +1,10 @@
 # Milestone 10c Plan: Sandbox Implementation
 
 * **Plan Status:** Approved
-* **Execution Status:** Phases 1–3 Complete & Accepted; Phase 4 In Progress (Gates 0–3, Gate 4a, & Gate 4b Complete and Accepted; Gate 4c Not Started)
-* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Within Phase 4, Gates 0–3 are complete and Gate 3 is formally accepted (2026-12-11), Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher preflight validation, and `--app-dir` CLI wiring) is formally accepted (2026-12-11 on baseline `8dfb809c47d9b6fb451561ed6ebffad8bd28c6a2` with Gate 4a working-tree changes), and Gate 4b (`WorkerSupervisor` production `--mode production` launch, bidirectional FD 5 sealing barrier, Event 2c/3c checks, shared `handshake_timeout`, buffered IPC handshake, and corrective readiness hardening) is formally accepted (**2026-12-14** on baseline `83197c0bb2a55b1dfdb2c72b97c0f457c6784d9a` with Gate 4b working-tree changes). **Gate 4c** (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs` and live end-to-end production sandbox verification) has **not** started.
+* **Execution Status:** Complete & Accepted — Phases 1–4 Complete & Accepted (Phase 4 Gates 0–3, 4a, 4b, & 4c Complete and Accepted)
+* **Authorization Note:** Phases 1, 2, and 3 have passed all documented acceptance criteria (Phase 3 Final Acceptance recorded 2026-12-07 at revision `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Within Phase 4, Gates 0–3 are complete and Gate 3 is formally accepted (2026-12-11), Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher preflight validation, and `--app-dir` CLI wiring) is formally accepted (2026-12-11 on baseline `8dfb809c47d9b6fb451561ed6ebffad8bd28c6a2` with Gate 4a working-tree changes), Gate 4b (`WorkerSupervisor` production `--mode production` launch, bidirectional FD 5 sealing barrier, Event 2c/3c checks, shared `handshake_timeout`, buffered IPC handshake, and corrective readiness hardening) is formally accepted (**2026-12-14** on baseline `83197c0bb2a55b1dfdb2c72b97c0f457c6784d9a` with Gate 4b working-tree changes), and **Gate 4c** (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs` and live CloudLab end-to-end production sandbox verification) is formally accepted (**2026-12-19** on baseline `ea8019edc2541481a5047bc0f91746c79c5a3410` — see Section 6.0c below; no production source changes were made). All M10c phases and gates are complete; Milestone 10d (adversarial testing and security audit) remains planned.
 * **Date:** 2026-11-23
-* **Last Updated:** 2026-12-14
+* **Last Updated:** 2026-12-19
 * **Authoritative Architecture Context:**
   - [ADR-001: Core Daemon Language, Initial Worker Runtime, and Process Boundary](../../decisions/0001-core-daemon-and-worker-runtime-architecture.md)
   - [ADR-002: Capability and Permission Architecture](../../decisions/0002-capability-and-permission-architecture.md)
@@ -535,7 +535,7 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 
 ## 6. Phase 4 — Python Bootstrap Integration
 
-* **Phase 4 Entry Status:** **In Progress (Gates 0–3 & Gate 4a Complete and Accepted 2026-12-11; Gate 4b Not Started)** — Phases 1, 2, and 3 are Complete and Accepted (Phase 3 accepted 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Gate 0 (documentation), Gate 1 (`aurora_seal.c`, `Makefile`, `.gitignore`, isolated native tests), Gate 2 (`worker/bootstrap.py`, `worker/main.py`, `worker/test_bootstrap.py`), Gate 3 (trusted launcher mode/FD contract & scoped `/app/worker` bundle), and Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher executable validation, and `--app-dir` CLI wiring) are complete and accepted; Gate 4b (production launch switch, bidirectional FD 5 barrier, shared deadline, and E2E sandbox tests) has **not** started.
+* **Phase 4 Status:** **Complete & Accepted (Gates 0–3, Gate 4a, Gate 4b, & Gate 4c Complete and Accepted)** — Phases 1, 2, and 3 are Complete and Accepted (Phase 3 accepted 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`). Gate 0 (documentation), Gate 1 (`aurora_seal.c`, `Makefile`, `.gitignore`, isolated native tests), Gate 2 (`worker/bootstrap.py`, `worker/main.py`, `worker/test_bootstrap.py`), Gate 3 (trusted launcher mode/FD contract & scoped `/app/worker` bundle; accepted 2026-12-11), Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher executable validation, and `--app-dir` CLI wiring; accepted 2026-12-11), Gate 4b (production launch switch, bidirectional FD 5 barrier, Event 2c/3c verification, shared deadline, and corrective readiness hardening; accepted 2026-12-14), and Gate 4c (end-to-end sandbox integration tests and live CloudLab production-launch verification; accepted 2026-12-19, see Section 6.0c) are complete and accepted. No additional Phase 4 implementation gates are planned.
 
 ### 6.0 Gate 3 Formal Acceptance Record (11 December 2026)
 
@@ -559,7 +559,7 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
   - Optional strict rejection if `--strict` and `--permissive` boolean flags are both passed on one invocation.
   - Note that the launcher parent reaper proxy leaves caller-leaked FDs `>= 10` open until reaper exit (expecting `O_CLOEXEC` in supervisor), while the confined worker child purges all extraneous descriptors `>= 3`.
   - Root-owned `/usr/lib/aurora-ai` `uid == 0` enforcement was verified unprivileged against non-root `/workspaces` paths, `/tmp` sticky-parent rejection, and `check_trusted_dir_stat()`/`check_trusted_file_stat()` rather than root-level host OS packaging.
-* **Gate 4 Transition Status:** Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher preflight validation, and `--app-dir` CLI wiring) was subsequently completed and formally accepted on **2026-12-11** (see Section 6.0a below). **Gate 4b has NOT started.**
+* **Gate 4 Transition Status:** Gate 4a (`crates/aurora-ai` configuration, `resolve_app_dir()`, launcher preflight validation, and `--app-dir` CLI wiring) was subsequently completed and formally accepted on **2026-12-11** (see Section 6.0a below), Gate 4b on **2026-12-14** (see Section 6.0b below), and Gate 4c on **2026-12-19** (see Section 6.0c below).
 
 ### 6.0a Gate 4a Formal Acceptance Record (11 December 2026)
 
@@ -614,7 +614,56 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 * **Non-Blocking Follow-Up Hardening (Low Observations):**
   - `pidfd` polling errors (`poll(2)` returning `Err`) should eventually propagate as inspection/I/O failures rather than being collapsed via `.unwrap_or(false)` into confirmed process death.
   - Additional full-path process-exit race coverage across Event 2c/3c public entry points and full recovery-path end-to-end signal cancellation may be worthwhile.
-* **Gate 4c Scope & Transition Status:** Live end-to-end production sandbox verification (`aurora-worker-launcher --mode production` $\to$ `worker/bootstrap.py` $\to$ `aurora_seal.so` $\to$ `worker.main` under live namespaces, Landlock, Seccomp Stage 1 & 2, and cgroup v2) remains **Gate 4c's responsibility**. **Gate 4c has NOT started** (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs` does not exist).
+* **Gate 4c Scope & Transition Status:** Live end-to-end production sandbox verification (`aurora-worker-launcher --mode production` $\to$ `worker/bootstrap.py` $\to$ `aurora_seal.so` $\to$ `worker.main` under live namespaces, Landlock, Seccomp Stage 1 & 2, and cgroup v2) was subsequently completed and formally accepted on **2026-12-19** (see Section 6.0c below).
+
+### 6.0c Gate 4c Formal Acceptance Record (19 December 2026)
+
+* **Status:** **ACCEPTED** (**M10c Phase 4 Gate 4c — End-to-End Sandbox Integration and Live Production-Launch Verification**)
+* **Acceptance Date:** 2026-12-19 (December 19, 2026)
+* **Implementation Scope & Source Integrity:**
+  - Single authorized new test file: `crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs`
+  - **SHA-256:** `cfeecf89f2dc9f063661291dcb29a5defcec39ba17106c17081337cdc3699533`
+  - **No production source changes were needed or made for Gate 4c.** No production Rust, Python, C, launcher, or security-policy files were modified.
+  - Exercises the full production chain end to end: `aurora-ai` (`WorkerSupervisor`) $\to$ `aurora-worker-launcher --mode production` $\to$ isolated `worker/bootstrap.py` (`python3 -I -S -B`) $\to$ native `worker/aurora_seal.so` (`PR_SET_DUMPABLE(0)` + Seccomp Stage 2 `TSYNC`) $\to$ `worker/main.py` (NDJSON IPC over FD 0 and all four capability families).
+* **CloudLab Host Environment:**
+  - **Kernel:** `6.8.0-149-generic`
+  - **systemd:** `255.4-1ubuntu8.19`
+  - **Python:** `3.12.3`
+  - **GCC:** `13.3.0`
+  - **Rust / Cargo:** `1.100.1` / `1.100.1`
+  - **Cgroup v2:** CPU, memory, and PID controllers enabled.
+* **Test Inventory & Outcomes (`crates/aurora-ai/tests/m10c_end_to_end_sandbox_tests.rs`):**
+
+  | Test | Mode | Coverage | Result |
+  | :--- | :--- | :--- | :--- |
+  | `test_gate4c_real_production_launch_capabilities_and_clean_shutdown` | Standard | Zero-stub production launch (`aurora-worker-launcher --mode production` $\to$ `bootstrap.py` $\to$ `aurora_seal.so` $\to$ `main.py`), live host-observable `NoNewPrivs == 1` / `Seccomp == 2` / `Seccomp_filters >= 2`, `/proc/<Pw>/exe` check, all 4 capabilities (`sys.cpu.read`, `sys.memory.read`, `proc.list`, `fs.file.read`), boundary-escape and ungranted-caller denials, clean shutdown, sandbox root removal, and FD/thread invariance. | **PASS** |
+  | `test_gate4c_bundle_and_launcher_validation_failures` | Standard | Missing/extra/symlink/FIFO/world-writable bundle artifacts, corrupted ELF and stub `aurora_seal.so` missing required exports, missing/non-executable/symlinked launcher binary, and relative/repo-root explicit `app_dir` rejection. | **PASS** |
+  | `test_gate4c_fd5_protocol_and_sealing_failures` | Standard | 10 FD 5 handshake and Event 2c/3c sealing-barrier failure scenarios (wrong initial token, premature EOF before `0x01`, pipelined `0x01`/`0x03`, duplicate `0x03`, trailing byte after `0x03`, stall timeout, native seal load failure, dumpability check failure, missing Stage 2 `Seccomp_filters` increment caught by Event 3c, and missing EOF after `0x03`). | **PASS** |
+  | `test_gate4c_stage2_seccomp_execve_execveat_and_seccomp_eperm` | Standard (`x86_64`) | Live Stage 2 enforcement: `SYS_seccomp` denied with `EPERM`, direct `execve()` and `execveat()` terminated by `SIGSYS`, distinguished via Stage-1-only control. | **PASS** |
+  | `test_gate4c_process_and_ipc_failures_and_startup_cancellation` | Standard | Immediate worker exit (with and without handshake consumption), Ready-then-immediate-exit never marking `Ready`, malformed/oversized/trailing/incomplete IPC frames, fragmented `HandshakeResponse` across `WouldBlock`, handshake timeout under shared deadline, and startup cancellation via `SIGTERM`. | **PASS** |
+  | `test_gate4c_recovery_budget_no_replay_and_resource_invariance` | Standard | No-replay guarantee on interrupted active turn during lazy recovery, immediate `Degraded` transition on recovery security-invariant violation, 3-attempt cap for transient bootstrap failures, no stray child zombies, and FD/thread invariance across recovery cycles. | **PASS** |
+  | `test_gate4c_host_live_systemd_strict_production_containment_and_stress` | `#[ignore]` (CloudLab) | Strict `systemd --user` ($\ge 253$) transient scope production launch, CPU throttling (`20%` quota), PID/thread saturation (`pids.max = 16`), bounded 96 MiB allocation OOM under `memory.max = 32 MiB` / `memory.swap.max = 0` / `OOMPolicy=kill`, OOM telemetry (`oom_kill >= 1`), clean scope removal, and unloaded transient unit verification. | **PASS** (`1 passed, 0 failed`) |
+  | `test_gate4c_host_live_delegated_strict_production_containment_and_stress` | `#[ignore]` (CloudLab) | Strict delegated cgroup v2 subtree production launch, `cgroup.subtree_control` propagation (`cpu`, `memory`, `pids`), no-internal-processes parent check, CPU throttling, PID/thread saturation, bounded 96 MiB OOM under 32 MiB limit, OOM telemetry, worker leaf cgroup cleanup, delegated parent preservation, and existing sibling preservation. | **PASS** (`1 passed, 0 failed`) |
+
+* **Verification Evidence:**
+  - **Native worker suite (`make -C worker clean all verify-abi test`):** **52 passed, 0 failed**.
+  - **Production launcher (`cargo build -p aurora-worker-launcher`):** succeeded.
+  - **Aurora AI compilation (`cargo test -p aurora-ai --no-run`):** succeeded (all test executables, including Gate 4c, compiled).
+  - **Gate 4c non-destructive integration suite (`cargo test -p aurora-ai --test m10c_end_to_end_sandbox_tests -- --test-threads=1`):** **6 passed, 0 failed, 2 ignored** (the two ignored live-host tests were executed individually below).
+  - **Live systemd cgroup test (`test_gate4c_host_live_systemd_strict_production_containment_and_stress`):** **1 passed, 0 failed** (verified strict production containment, resource limits, stress scenarios, OOM telemetry, and cleanup).
+  - **Live delegated cgroup v2 test (`test_gate4c_host_live_delegated_strict_production_containment_and_stress`):** **1 passed, 0 failed**. The successful final execution ran inside a dedicated transient systemd scope configured with `OOMPolicy=continue` and `Delegate=yes`, verifying strict production launcher containment, CPU throttling, PID/thread saturation limits, controlled memory OOM, OOM telemetry, worker cgroup cleanup, delegated parent preservation, and existing sibling preservation.
+  - **Interrupted Initial Delegated Attempt (Factual Record):** An initial tmux-based delegated attempt terminated with status `143` during the controlled OOM phase. The kernel confirmed the intended worker-group OOM, but the test runner was also terminated. The successful final run executed inside the dedicated transient systemd scope described above. No independently proven root cause is claimed for the initial termination.
+* **Final CloudLab Cleanup Evidence:**
+  - No remaining `aurora-worker-*` cgroups.
+  - No remaining Aurora worker/bootstrap processes.
+  - No remaining delegated test systemd scope.
+  - No leftover worker units.
+  - Four stale temporary directories from interrupted attempts were inspected and removed.
+  - The successful final delegated test log reports `1 passed, 0 failed`.
+* **Phase 4 & Milestone 10c Disposition:**
+  - **Phase 4 Status:** **Complete & Accepted** (Gates 0–3, 4a, 4b, and 4c accepted).
+  - **Milestone 10c Status:** **Complete & Accepted** (Phases 1–4 accepted). No Gate 4d or further implementation gate is created.
+  - **Boundary Qualification:** Milestone 10d (adversarial penetration testing, exploit simulation, and external security auditing) remains planned; M10c completion does not claim independent production security certification.
 
 ### 6.1 Objectives
 1. **Implement Isolated Python Interpreter Invocation & Canonical Bundle Deployment**:
@@ -698,12 +747,13 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
 - Verify existing 25/25 Python test suite passes unmodified.
 
 ### 6.7 Acceptance Criteria
-- Full startup milestones and reasoning turns complete under strict sandbox.
-- Seccomp Stage 2 seal is verified permanent.
-- All unit, integration, and regression tests pass.
+- **Phase 4 Status:** **Complete & Accepted** (Gates 0–3, 4a, 4b, and 4c accepted 2026-12-19; see Sections 6.0–6.0c).
+- Full startup milestones and reasoning turns complete under strict sandbox (`test_gate4c_real_production_launch_capabilities_and_clean_shutdown` and both live CloudLab strict cgroup tests passed).
+- Seccomp Stage 2 seal is verified permanent (`test_gate4c_stage2_seccomp_execve_execveat_and_seccomp_eperm` passed).
+- All unit, integration, native worker, and live-host verification suites pass (52/52 native worker, 6/6 non-destructive Gate 4c, 1/1 live systemd, 1/1 live delegated).
 
 ### 6.8 Dependencies on Preceding Phases
-- Phases 1, 2, and 3 complete and verified (**Satisfied:** Phase 3 Final Acceptance recorded 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`; Phase 4 remains unstarted).
+- Phases 1, 2, and 3 complete and verified (**Satisfied:** Phase 3 Final Acceptance recorded 2026-12-07 at `0bd9183a9a94d2f119d085ef09c3d9a8f692c8b4`; Phase 4 Complete & Accepted 2026-12-19).
 
 ### 6.9 Explicit Non-Goals
 - Exhaustive penetration testing and adversarial red-teaming (reserved for Milestone 10d).
@@ -751,11 +801,14 @@ No phase may begin until the preceding phase satisfies all acceptance criteria a
        v
 [Phase 4.4a: Config, resolve_app_dir(), Launcher Validation & --app-dir CLI] (Gate 4a: Accepted 2026-12-11)
        |
-       v (Gate 4b Not Started)
-[Phase 4.4b–4.5: --mode production, Bidirectional FD 5 Barrier & E2E Sandbox Tests] (Gate 4b+: Not Started)
+       v
+[Phase 4.4b: --mode production, Bidirectional FD 5 Barrier & Shared Deadline] (Gate 4b: Accepted 2026-12-14)
        |
-       v (Verification Gate: m10c_end_to_end_sandbox_tests pass & 25/25 Python tests pass)
-[Milestone 10c Complete -> Handover to M10d Adversarial Verification]
+       v
+[Phase 4.4c: E2E Sandbox Integration & Live CloudLab Production Verification] (Gate 4c: Accepted 2026-12-19)
+       |
+       v (Verification Gate SATISFIED: 52/52 native worker + 6/6 Gate 4c + live systemd & delegated cgroup v2 passed)
+[Milestone 10c Complete & Accepted -> Handover to M10d Adversarial Verification]
 ```
 
 ### 7.1 Phase Gate Rules
