@@ -61,6 +61,7 @@ pub enum HandshakeStatus {
 
 /// Handshake response returned by worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HandshakeResponse {
     /// Protocol version acknowledged by worker.
     pub protocol_version: u32,
@@ -99,6 +100,7 @@ pub struct RequestTurn {
 /// Note: This is an intent proposal only. The daemon deterministic policy engine
 /// validates, authorizes, and executes the capability.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProposeCapability {
     /// Protocol version.
     pub protocol_version: u32,
@@ -162,6 +164,7 @@ pub enum TurnStatus {
 
 /// Worker signals the turn is complete and provides final synthesized response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompleteTurn {
     /// Protocol version.
     pub protocol_version: u32,
@@ -298,9 +301,127 @@ impl CompleteTurn {
     }
 }
 
+/// Validates JSON bytes in a single recursive pass for duplicate object keys across all
+/// nesting depths (including inside `serde_json::Value` maps such as `ProposeCapability.parameters`).
+///
+/// `serde`'s derived struct `Deserialize` already rejects duplicate top-level struct fields,
+/// whereas `serde_json::Value` silently discards duplicate keys in maps. Using a lightweight
+/// `DeserializeSeed` visitor avoids building a throwaway `Value` tree before typed decoding.
+pub fn validate_no_duplicate_json_keys(bytes: &[u8]) -> Result<(), serde_json::Error> {
+    struct NoDupVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for NoDupVisitor {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any valid JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _v: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _v: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _v: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _v: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_string<E>(self, _v: String) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element_seed(NoDupSeed)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut seen = std::collections::HashSet::<String>::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate JSON object key '{key}'"
+                    )));
+                }
+                map.next_value_seed(NoDupSeed)?;
+            }
+            Ok(())
+        }
+    }
+
+    struct NoDupSeed;
+    impl<'de> serde::de::DeserializeSeed<'de> for NoDupSeed {
+        type Value = ();
+        fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+        where
+            D: serde::de::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(NoDupVisitor)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    serde::de::DeserializeSeed::deserialize(NoDupSeed, &mut de)?;
+    de.end()
+}
+
+/// Deserializes a `WorkerToDaemonMessage` strictly, rejecting unknown fields and recursive
+/// duplicate JSON object keys.
+pub fn parse_worker_to_daemon_strict(
+    bytes: &[u8],
+) -> Result<WorkerToDaemonMessage, serde_json::Error> {
+    validate_no_duplicate_json_keys(bytes)?;
+    serde_json::from_slice(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_strict_worker_message_rejects_unknown_fields_and_nested_duplicate_keys() {
+        // Unknown field on ProposeCapability (e.g., forged caller)
+        let unk = br#"{"type":"propose_capability","protocol_version":1,"turn_id":"t1","call_id":"c1","capability_name":"sys.cpu.read","parameters":{},"caller":"root"}"#;
+        assert!(parse_worker_to_daemon_strict(unk).is_err());
+
+        // Unknown field on HandshakeResponse and CompleteTurn
+        let unk_hs = br#"{"type":"handshake_response","protocol_version":1,"worker_version":"0.1.0","status":"ready","sandboxed":true}"#;
+        assert!(parse_worker_to_daemon_strict(unk_hs).is_err());
+        let unk_ct = br#"{"type":"complete_turn","protocol_version":1,"turn_id":"t1","status":"success","response_text":"hi","admin":true}"#;
+        assert!(parse_worker_to_daemon_strict(unk_ct).is_err());
+
+        // Nested duplicate key inside ProposeCapability.parameters (serde_json::Value alone misses this!)
+        let nested_dup = br#"{"type":"propose_capability","protocol_version":1,"turn_id":"t1","call_id":"c1","capability_name":"fs.file.read","parameters":{"path":"safe.txt","path":"evil.txt"}}"#;
+        let err = parse_worker_to_daemon_strict(nested_dup).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate JSON object key"),
+            "err={err}"
+        );
+
+        // Deeply nested duplicate key inside array/object
+        let deep_dup = br#"{"type":"propose_capability","protocol_version":1,"turn_id":"t1","call_id":"c1","capability_name":"sys.cpu.read","parameters":{"a":[{"b":1,"b":2}]}}"#;
+        assert!(parse_worker_to_daemon_strict(deep_dup).is_err());
+
+        // Valid message round-trips cleanly
+        let ok = br#"{"type":"propose_capability","protocol_version":1,"turn_id":"t1","call_id":"c1","capability_name":"fs.file.read","parameters":{"path":"notes.txt"}}"#;
+        assert!(parse_worker_to_daemon_strict(ok).is_ok());
+    }
 
     #[test]
     fn test_construct_and_validate_handshake() {

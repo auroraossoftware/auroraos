@@ -2273,17 +2273,36 @@ fn test_gate4c_host_live_systemd_strict_production_containment_and_stress() {
     }
 }
 
+fn require_explicit_delegated_root(backend: &DelegatedCgroupBackend) -> PathBuf {
+    let raw = std::env::var("AURORA_M10D_DELEGATED_ROOT").expect(
+        "AURORA_M10D_DELEGATED_ROOT must be set to an explicit dedicated empty cgroup v2 directory",
+    );
+    assert!(
+        !raw.trim().is_empty(),
+        "AURORA_M10D_DELEGATED_ROOT must not be empty"
+    );
+    let path = PathBuf::from(&raw);
+    assert!(
+        path.is_absolute(),
+        "AURORA_M10D_DELEGATED_ROOT must be an absolute path, got: {raw}"
+    );
+    let delegated_root = backend
+        .discover_delegated_root(Some(&path))
+        .unwrap_or_else(|e| {
+            panic!("Explicit AURORA_M10D_DELEGATED_ROOT '{raw}' failed validation: {e}")
+        });
+    assert_ne!(delegated_root, Path::new("/sys/fs/cgroup"));
+    delegated_root
+}
+
 #[test]
-#[ignore = "Host-dependent (CloudLab VM only): requires writable delegated cgroup v2 subtree and AURORA_ENABLE_DESTRUCTIVE_CGROUP_TESTS=1"]
+#[ignore = "Host-dependent (CloudLab VM only): requires AURORA_M10D_DELEGATED_ROOT (writable empty delegated cgroup v2 subtree) and AURORA_ENABLE_DESTRUCTIVE_CGROUP_TESTS=1"]
 fn test_gate4c_host_live_delegated_strict_production_containment_and_stress() {
     require_destructive_live_cgroup_opt_in();
     let caller = CallerIdentity::principal("live-delegated-gate4c");
 
     let backend = DelegatedCgroupBackend::new();
-    let delegated_root = backend
-        .discover_delegated_root(None)
-        .expect("No writable non-root delegated cgroup v2 subtree on this host");
-    assert_ne!(delegated_root, Path::new("/sys/fs/cgroup"));
+    let delegated_root = require_explicit_delegated_root(&backend);
 
     let existing_sibling_entries: HashSet<String> = fs::read_dir(&delegated_root)
         .unwrap()

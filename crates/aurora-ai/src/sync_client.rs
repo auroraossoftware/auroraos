@@ -210,6 +210,17 @@ pub fn read_pidfd_fdinfo_pid(pidfd: &OwnedFd) -> Option<u32> {
     read_pidfd_fdinfo_pid_from_dir(pidfd, Path::new("/proc/self/fdinfo"))
 }
 
+fn require_pidfd_alive<F>(
+    pidfd: &OwnedFd,
+    label: &str,
+    on_err: F,
+) -> Result<bool, SyncProtocolError>
+where
+    F: FnOnce(String) -> SyncProtocolError,
+{
+    is_pidfd_alive(pidfd).map_err(|e| on_err(format!("pidfd poll failed for {label}: {e}")))
+}
+
 /// Executes Steps 4–7 of the PID identity proof immediately after `WORKER_FORKED(Pw)`:
 /// opens `pidfd_w`, checks `/proc/<Pw>/status` `PPid == Pl`, captures `starttime_w` & `fdinfo`,
 /// and verifies both `pidfd_l` and `pidfd_w` remain live around inspection.
@@ -218,7 +229,11 @@ pub fn bind_and_verify_forked_worker(
     launcher_pidfd: &OwnedFd,
     worker_pid: u32,
 ) -> Result<(OwnedFd, u64), SyncProtocolError> {
-    if !is_pidfd_alive(launcher_pidfd).unwrap_or(false) {
+    if !require_pidfd_alive(
+        launcher_pidfd,
+        "launcher",
+        SyncProtocolError::ProtocolViolation,
+    )? {
         return Err(SyncProtocolError::ProtocolViolation(
             "launcher died before WORKER_FORKED identity binding".to_string(),
         ));
@@ -259,8 +274,11 @@ pub fn bind_and_verify_forked_worker(
         )));
     }
 
-    if !is_pidfd_alive(launcher_pidfd).unwrap_or(false)
-        || !is_pidfd_alive(&pidfd_w).unwrap_or(false)
+    if !require_pidfd_alive(
+        launcher_pidfd,
+        "launcher",
+        SyncProtocolError::ProtocolViolation,
+    )? || !require_pidfd_alive(&pidfd_w, "worker", SyncProtocolError::ProtocolViolation)?
     {
         return Err(SyncProtocolError::ProtocolViolation(
             "launcher or worker exited during identity binding (PID reuse guard)".to_string(),
@@ -283,7 +301,11 @@ pub fn verify_post_exec_handoff(
     expected_starttime: u64,
     expected_exe: ExpectedExecutableIdentity,
 ) -> Result<(), SyncProtocolError> {
-    if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
+    if !is_pidfd_alive(pidfd_w).map_err(|e| SyncProtocolError::ExecHandoffFailed {
+        err_code: None,
+        os_errno: e.raw_os_error(),
+        detail: format!("pidfd poll failed for worker before exec handoff check: {e}"),
+    })? {
         return Err(SyncProtocolError::ExecHandoffFailed {
             err_code: None,
             os_errno: None,
@@ -369,7 +391,11 @@ pub fn verify_post_exec_handoff(
         });
     }
 
-    if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
+    if !is_pidfd_alive(pidfd_w).map_err(|e| SyncProtocolError::ExecHandoffFailed {
+        err_code: None,
+        os_errno: e.raw_os_error(),
+        detail: format!("pidfd poll failed for worker during /proc/<Pw>/exe check: {e}"),
+    })? {
         return Err(SyncProtocolError::ExecHandoffFailed {
             err_code: None,
             os_errno: None,
@@ -406,14 +432,16 @@ fn classify_proc_io_error(
     pidfd_w: &OwnedFd,
     stage: &str,
 ) -> SyncProtocolError {
-    if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
-        SyncProtocolError::BootTransientFailure(format!(
+    match is_pidfd_alive(pidfd_w) {
+        Ok(false) => SyncProtocolError::BootTransientFailure(format!(
             "worker exited during {stage} ({path_desc}): {err}"
-        ))
-    } else {
-        SyncProtocolError::BootstrapSealFailed(format!(
+        )),
+        Ok(true) => SyncProtocolError::BootstrapSealFailed(format!(
             "cannot read {path_desc} during {stage}: {err}"
-        ))
+        )),
+        Err(poll_err) => SyncProtocolError::BootstrapSealFailed(format!(
+            "cannot read {path_desc} during {stage} ({err}) and pidfd poll failed: {poll_err}"
+        )),
     }
 }
 
@@ -428,12 +456,16 @@ fn verify_pidfd_fdinfo_or_exit(
     if observed == Some(worker_pid) {
         return Ok(());
     }
-    if !is_pidfd_alive(launcher_pidfd).unwrap_or(false) {
+    if !require_pidfd_alive(
+        launcher_pidfd,
+        "launcher",
+        SyncProtocolError::BootstrapSealFailed,
+    )? {
         return Err(SyncProtocolError::BootTransientFailure(format!(
             "launcher exited during {stage} pidfd fdinfo check"
         )));
     }
-    if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
+    if !require_pidfd_alive(pidfd_w, "worker", SyncProtocolError::BootstrapSealFailed)? {
         return Err(SyncProtocolError::BootTransientFailure(format!(
             "worker exited during {stage} pidfd fdinfo check (fdinfo Pid={observed:?})"
         )));
@@ -455,12 +487,16 @@ pub fn verify_pre_seal_identity_with_proc_root(
     let worker_pid = identity.worker_pid;
     let pidfd_w = &identity.worker_pidfd;
 
-    if !is_pidfd_alive(launcher_pidfd).unwrap_or(false) {
+    if !require_pidfd_alive(
+        launcher_pidfd,
+        "launcher",
+        SyncProtocolError::BootstrapSealFailed,
+    )? {
         return Err(SyncProtocolError::BootTransientFailure(
             "launcher exited before pre-seal identity verification".to_string(),
         ));
     }
-    if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
+    if !require_pidfd_alive(pidfd_w, "worker", SyncProtocolError::BootstrapSealFailed)? {
         return Err(SyncProtocolError::BootTransientFailure(
             "worker exited before pre-seal identity verification".to_string(),
         ));
@@ -476,19 +512,21 @@ pub fn verify_pre_seal_identity_with_proc_root(
             "pre-seal stat read",
         )
     })?;
-    let actual_starttime = parse_proc_stat_starttime(&stat_raw).ok_or_else(|| {
-        if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
-            SyncProtocolError::BootTransientFailure(format!(
+    let actual_starttime =
+        parse_proc_stat_starttime(&stat_raw).ok_or_else(|| match is_pidfd_alive(pidfd_w) {
+            Ok(false) => SyncProtocolError::BootTransientFailure(format!(
                 "worker exited while parsing pre-seal {}/stat",
                 pw_dir.display()
-            ))
-        } else {
-            SyncProtocolError::BootstrapSealFailed(format!(
+            )),
+            Ok(true) => SyncProtocolError::BootstrapSealFailed(format!(
                 "cannot parse starttime from {}/stat",
                 pw_dir.display()
-            ))
-        }
-    })?;
+            )),
+            Err(poll_err) => SyncProtocolError::BootstrapSealFailed(format!(
+                "cannot parse starttime from {}/stat and pidfd poll failed: {poll_err}",
+                pw_dir.display()
+            )),
+        })?;
     if actual_starttime != identity.worker_starttime {
         return Err(SyncProtocolError::BootstrapSealFailed(format!(
             "pre-seal starttime mismatch (PID reuse detected): expected {}, got {actual_starttime}",
@@ -507,15 +545,18 @@ pub fn verify_pre_seal_identity_with_proc_root(
             "pre-seal status read",
         )
     })?;
-    let st = parse_proc_status(&status_raw).ok_or_else(|| {
-        if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
-            SyncProtocolError::BootTransientFailure(format!(
-                "worker exited while parsing pre-seal {}/status",
-                pw_dir.display()
-            ))
-        } else {
+    let st = parse_proc_status(&status_raw).ok_or_else(|| match is_pidfd_alive(pidfd_w) {
+        Ok(false) => SyncProtocolError::BootTransientFailure(format!(
+            "worker exited while parsing pre-seal {}/status",
+            pw_dir.display()
+        )),
+        Ok(true) => {
             SyncProtocolError::BootstrapSealFailed(format!("malformed {}/status", pw_dir.display()))
         }
+        Err(poll_err) => SyncProtocolError::BootstrapSealFailed(format!(
+            "malformed {}/status and pidfd poll failed: {poll_err}",
+            pw_dir.display()
+        )),
     })?;
     if st.pid != worker_pid || st.tgid != worker_pid || st.ppid != launcher_pid {
         return Err(SyncProtocolError::BootstrapSealFailed(format!(
@@ -537,17 +578,18 @@ pub fn verify_pre_seal_identity_with_proc_root(
     })?;
 
     let exe_path = pw_dir.join("exe");
-    let exe_meta = fs::metadata(&exe_path).map_err(|e| {
-        if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
-            SyncProtocolError::BootTransientFailure(format!(
-                "worker exited during pre-seal exe stat: {e}"
-            ))
-        } else {
-            SyncProtocolError::BootstrapSealFailed(format!(
-                "cannot stat {}/exe while dumpable == 1: {e}",
-                pw_dir.display()
-            ))
-        }
+    let exe_meta = fs::metadata(&exe_path).map_err(|e| match is_pidfd_alive(pidfd_w) {
+        Ok(false) => SyncProtocolError::BootTransientFailure(format!(
+            "worker exited during pre-seal exe stat: {e}"
+        )),
+        Ok(true) => SyncProtocolError::BootstrapSealFailed(format!(
+            "cannot stat {}/exe while dumpable == 1: {e}",
+            pw_dir.display()
+        )),
+        Err(poll_err) => SyncProtocolError::BootstrapSealFailed(format!(
+            "cannot stat {}/exe while dumpable == 1 ({e}) and pidfd poll failed: {poll_err}",
+            pw_dir.display()
+        )),
     })?;
     let actual_exe = ExpectedExecutableIdentity {
         dev: exe_meta.dev(),
@@ -560,7 +602,11 @@ pub fn verify_pre_seal_identity_with_proc_root(
         )));
     }
 
-    if !is_pidfd_alive(launcher_pidfd).unwrap_or(false) || !is_pidfd_alive(pidfd_w).unwrap_or(false)
+    if !require_pidfd_alive(
+        launcher_pidfd,
+        "launcher",
+        SyncProtocolError::BootstrapSealFailed,
+    )? || !require_pidfd_alive(pidfd_w, "worker", SyncProtocolError::BootstrapSealFailed)?
     {
         return Err(SyncProtocolError::BootTransientFailure(
             "launcher or worker exited during pre-seal verification".to_string(),
@@ -606,12 +652,16 @@ pub fn verify_post_seal_status_with_proc_root(
     let worker_pid = identity.worker_pid;
     let pidfd_w = &identity.worker_pidfd;
 
-    if !is_pidfd_alive(launcher_pidfd).unwrap_or(false) {
+    if !require_pidfd_alive(
+        launcher_pidfd,
+        "launcher",
+        SyncProtocolError::BootstrapSealFailed,
+    )? {
         return Err(SyncProtocolError::BootTransientFailure(
             "launcher exited before post-seal verification".to_string(),
         ));
     }
-    if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
+    if !require_pidfd_alive(pidfd_w, "worker", SyncProtocolError::BootstrapSealFailed)? {
         return Err(SyncProtocolError::BootTransientFailure(
             "worker exited after BOOT_ACK_SEALED before post-seal verification".to_string(),
         ));
@@ -627,19 +677,21 @@ pub fn verify_post_seal_status_with_proc_root(
             "post-seal stat read",
         )
     })?;
-    let actual_starttime = parse_proc_stat_starttime(&stat_raw).ok_or_else(|| {
-        if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
-            SyncProtocolError::BootTransientFailure(format!(
+    let actual_starttime =
+        parse_proc_stat_starttime(&stat_raw).ok_or_else(|| match is_pidfd_alive(pidfd_w) {
+            Ok(false) => SyncProtocolError::BootTransientFailure(format!(
                 "worker exited while parsing post-seal {}/stat",
                 pw_dir.display()
-            ))
-        } else {
-            SyncProtocolError::BootstrapSealFailed(format!(
+            )),
+            Ok(true) => SyncProtocolError::BootstrapSealFailed(format!(
                 "cannot parse post-seal starttime from {}/stat",
                 pw_dir.display()
-            ))
-        }
-    })?;
+            )),
+            Err(poll_err) => SyncProtocolError::BootstrapSealFailed(format!(
+                "cannot parse post-seal starttime from {}/stat and pidfd poll failed: {poll_err}",
+                pw_dir.display()
+            )),
+        })?;
     if actual_starttime != identity.worker_starttime {
         return Err(SyncProtocolError::BootstrapSealFailed(format!(
             "post-seal starttime mismatch (PID reuse detected): expected {}, got {actual_starttime}",
@@ -658,18 +710,19 @@ pub fn verify_post_seal_status_with_proc_root(
             "post-seal status read",
         )
     })?;
-    let st = parse_proc_status(&status_raw).ok_or_else(|| {
-        if !is_pidfd_alive(pidfd_w).unwrap_or(false) {
-            SyncProtocolError::BootTransientFailure(format!(
-                "worker exited while parsing post-seal {}/status",
-                pw_dir.display()
-            ))
-        } else {
-            SyncProtocolError::BootstrapSealFailed(format!(
-                "malformed {}/status during post-seal check",
-                pw_dir.display()
-            ))
-        }
+    let st = parse_proc_status(&status_raw).ok_or_else(|| match is_pidfd_alive(pidfd_w) {
+        Ok(false) => SyncProtocolError::BootTransientFailure(format!(
+            "worker exited while parsing post-seal {}/status",
+            pw_dir.display()
+        )),
+        Ok(true) => SyncProtocolError::BootstrapSealFailed(format!(
+            "malformed {}/status during post-seal check",
+            pw_dir.display()
+        )),
+        Err(poll_err) => SyncProtocolError::BootstrapSealFailed(format!(
+            "malformed {}/status during post-seal check and pidfd poll failed: {poll_err}",
+            pw_dir.display()
+        )),
     })?;
     if st.pid != worker_pid || st.tgid != worker_pid || st.ppid != launcher_pid {
         return Err(SyncProtocolError::BootstrapSealFailed(format!(
@@ -697,7 +750,11 @@ pub fn verify_post_seal_status_with_proc_root(
         )));
     }
 
-    if !is_pidfd_alive(launcher_pidfd).unwrap_or(false) || !is_pidfd_alive(pidfd_w).unwrap_or(false)
+    if !require_pidfd_alive(
+        launcher_pidfd,
+        "launcher",
+        SyncProtocolError::BootstrapSealFailed,
+    )? || !require_pidfd_alive(pidfd_w, "worker", SyncProtocolError::BootstrapSealFailed)?
     {
         return Err(SyncProtocolError::BootTransientFailure(
             "launcher or worker exited during post-seal verification".to_string(),
@@ -841,7 +898,13 @@ where
                     starttime_w,
                     expected_exe,
                 )?;
-            } else if !is_pidfd_alive(&pidfd_w).unwrap_or(false) {
+            } else if !is_pidfd_alive(&pidfd_w).map_err(|e| {
+                SyncProtocolError::ExecHandoffFailed {
+                    err_code: None,
+                    os_errno: e.raw_os_error(),
+                    detail: format!("pidfd poll failed for worker after SANDBOX_READY EOF: {e}"),
+                }
+            })? {
                 return Err(SyncProtocolError::ExecHandoffFailed {
                     err_code: None,
                     os_errno: None,

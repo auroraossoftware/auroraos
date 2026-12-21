@@ -404,14 +404,20 @@ fn test_hard_link_known_limitation_demonstration() {
 
     let provider = SandboxedLocalFileProvider::new(&sandbox_dir).expect("Provider init failed");
 
-    // Demonstrates known limitation: openat2 resolves the inode through directory entry
+    // M10d F-11 (Decision 7): Hard-linked files (st_nlink > 1) are now rejected against
+    // the opened descriptor metadata and mapped externally to PERMISSION_DENIED.
     let result = provider.read_file("link_to_secret.txt");
-    assert!(
-        result.is_ok(),
-        "Hard link inode resolution should demonstrate the known limitation"
-    );
-    let payload = result.unwrap();
-    assert_eq!(payload["content"], "OUTSIDE_CONFIDENTIAL_INODE");
+    match result {
+        Err(err) => {
+            assert_eq!(err.code, "PERMISSION_DENIED");
+            assert!(
+                err.message.to_lowercase().contains("hard-link"),
+                "Unexpected hard-link denial message: {}",
+                err.message
+            );
+        }
+        Ok(payload) => panic!("Hard-linked file must be rejected (F-11), got: {payload:?}"),
+    }
 
     let _ = fs::remove_dir_all(&base_dir);
 }

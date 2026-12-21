@@ -54,6 +54,56 @@ fn print_help() {
     print!("{}", help_text());
 }
 
+/// Escapes untrusted terminal-control characters at the CLI presentation boundary (M10d F-06).
+///
+/// Preserves ordinary printable text, `\n`, and `\t`. Escapes `\r`, `ESC` (neutralizing CSI, OSC,
+/// DCS, APC, PM, SOS sequences), all other C0 controls (`< 0x20`), `DEL` (`0x7f`), C1 controls
+/// (`U+0080`–`U+009F`), and Unicode bidirectional control/override characters.
+fn sanitize_terminal_output(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            '\r' => out.push_str("\\r"),
+            '\x1b' => out.push_str("\\x1b"),
+            '\x00'..='\x1f' => out.push_str(&format!("\\x{:02x}", ch as u32)),
+            '\x7f' => out.push_str("\\x7f"),
+            '\u{0080}'..='\u{009f}' => out.push_str(&format!("\\u{{{:04x}}}", ch as u32)),
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => out.push_str(&format!("\\u{{{:04x}}}", ch as u32)),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn require_cli_value<'a>(
+    args: &'a [String],
+    idx: usize,
+    flag: &str,
+    reject_flag_like: bool,
+) -> Result<&'a str, SupervisorError> {
+    let Some(val) = args.get(idx) else {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{flag} requires a value argument"
+        )));
+    };
+    if val.is_empty() {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{flag} requires a non-empty value argument"
+        )));
+    }
+    if reject_flag_like && val.starts_with("--") {
+        return Err(SupervisorError::SandboxUnavailable(format!(
+            "{flag} received flag-like value '{val}'"
+        )));
+    }
+    Ok(val.as_str())
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, SupervisorError> {
     let mut config = SupervisorConfig::default();
 
@@ -64,28 +114,19 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, SupervisorError> {
     let mut unauthorized = false;
     let mut anonymous = false;
     let mut permissive_requested = false;
+    let mut help_requested = false;
     let mut probe_harness: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--socket-path" => {
-                if i + 1 < args.len() {
-                    config = config.with_socket_path(PathBuf::from(&args[i + 1]));
-                    i += 1;
-                }
+                let val = require_cli_value(args, i + 1, "--socket-path", true)?;
+                config = config.with_socket_path(PathBuf::from(val));
+                i += 1;
             }
             "--app-dir" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err(SupervisorError::SandboxUnavailable(
-                        "--app-dir requires a path argument".to_string(),
-                    ));
-                };
-                if val.is_empty() {
-                    return Err(SupervisorError::SandboxUnavailable(
-                        "--app-dir requires a non-empty path argument".to_string(),
-                    ));
-                }
+                let val = require_cli_value(args, i + 1, "--app-dir", true)?;
                 config = config.with_app_dir(PathBuf::from(val));
                 i += 1;
             }
@@ -93,16 +134,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, SupervisorError> {
                 test_handshake_only = true;
             }
             "--request" => {
-                if i + 1 < args.len() {
-                    request_prompt = Some(args[i + 1].clone());
-                    i += 1;
-                }
+                let val = require_cli_value(args, i + 1, "--request", false)?;
+                request_prompt = Some(val.to_string());
+                i += 1;
             }
             "--caller" => {
-                if i + 1 < args.len() {
-                    caller_name = Some(args[i + 1].clone());
-                    i += 1;
-                }
+                let val = require_cli_value(args, i + 1, "--caller", true)?;
+                caller_name = Some(val.to_string());
+                i += 1;
             }
             "--unauthorized" => {
                 unauthorized = true;
@@ -111,27 +150,38 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, SupervisorError> {
                 anonymous = true;
             }
             "--duration" => {
-                if i + 1 < args.len() {
-                    duration_secs = args[i + 1].parse::<u64>().ok();
-                    i += 1;
-                }
+                let val = require_cli_value(args, i + 1, "--duration", true)?;
+                let parsed = val.parse::<u64>().map_err(|_| {
+                    SupervisorError::SandboxUnavailable(format!(
+                        "--duration requires a valid non-negative integer, got '{val}'"
+                    ))
+                })?;
+                duration_secs = Some(parsed);
+                i += 1;
             }
             "--permissive" => {
                 permissive_requested = true;
                 config = config.with_sandbox_mode(SandboxMode::Permissive);
             }
             "--test-probe-harness" => {
-                if i + 1 < args.len() {
-                    probe_harness = Some(PathBuf::from(&args[i + 1]));
-                    i += 1;
-                }
+                let val = require_cli_value(args, i + 1, "--test-probe-harness", true)?;
+                probe_harness = Some(PathBuf::from(val));
+                i += 1;
             }
             "--help" | "-h" => {
-                return Ok(CliAction::Help);
+                help_requested = true;
             }
-            _ => {}
+            unknown => {
+                return Err(SupervisorError::SandboxUnavailable(format!(
+                    "unrecognized option '{unknown}'"
+                )));
+            }
         }
         i += 1;
+    }
+
+    if help_requested {
+        return Ok(CliAction::Help);
     }
 
     if let Some(ref probe_path) = probe_harness {
@@ -245,7 +295,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "Turn execution completed with status: {:?}",
                     complete_turn.status
                 );
-                println!("Response:\n{}", complete_turn.response_text);
+                println!(
+                    "Response:\n{}",
+                    sanitize_terminal_output(&complete_turn.response_text)
+                );
             }
             Err(e) => {
                 eprintln!("Turn execution failed with error: {e}");
@@ -396,5 +449,27 @@ mod tests {
         assert!(help_text().contains("--app-dir <PATH>"));
         let help = parse_cli_args(&args(&["aurora-ai", "--help"])).unwrap();
         assert!(matches!(help, CliAction::Help));
+    }
+
+    #[test]
+    fn test_cli_rejects_unknown_flags_even_with_help_and_flag_like_values() {
+        assert!(parse_cli_args(&args(&["aurora-ai", "--bogus-unknown-flag"])).is_err());
+        assert!(parse_cli_args(&args(&["aurora-ai", "--bogus-unknown-flag", "--help"])).is_err());
+        assert!(parse_cli_args(&args(&["aurora-ai", "--app-dir", "--permissive"])).is_err());
+        assert!(parse_cli_args(&args(&["aurora-ai", "--duration", "abc"])).is_err());
+        assert!(parse_cli_args(&args(&["aurora-ai", "--request"])).is_err());
+    }
+
+    #[test]
+    fn test_sanitize_terminal_output_escapes_controls_and_preserves_newlines_tabs() {
+        let raw = "ok\n\tline\r\x1b[2J\x1b]52;c;AAAA\x07\x7f\u{009b}31m\u{202e}bidi";
+        let clean = sanitize_terminal_output(raw);
+        assert!(clean.starts_with("ok\n\tline\\r\\x1b[2J"));
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+        assert!(!clean.contains('\x7f'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\u{009b}'));
+        assert!(!clean.contains('\u{202e}'));
     }
 }

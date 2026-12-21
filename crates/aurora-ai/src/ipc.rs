@@ -169,7 +169,7 @@ pub fn parse_worker_message_line(
         return Ok(None);
     }
 
-    let message: WorkerToDaemonMessage = serde_json::from_slice(trimmed)?;
+    let message: WorkerToDaemonMessage = aurora_protocol::parse_worker_to_daemon_strict(trimmed)?;
     Ok(Some(message))
 }
 
@@ -205,11 +205,8 @@ pub fn read_daemon_message<R: BufRead>(
         None => return Ok(None),
     };
 
-    let trimmed = line_bytes
-        .strip_suffix(b"\n")
-        .unwrap_or(&line_bytes)
-        .strip_suffix(b"\r")
-        .unwrap_or(&line_bytes);
+    let without_nl = line_bytes.strip_suffix(b"\n").unwrap_or(&line_bytes);
+    let trimmed = without_nl.strip_suffix(b"\r").unwrap_or(without_nl);
 
     if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(None);
@@ -455,6 +452,56 @@ mod tests {
         assert!(read_worker_message_buffered(&mut reader, &mut pending)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn test_read_daemon_message_newline_crlf_whitespace_oversized_and_eof() {
+        let msg = DaemonToWorkerMessage::Handshake(aurora_protocol::Handshake::new("0.1.0"));
+        let raw_json = serde_json::to_string(&msg).unwrap();
+
+        // LF-terminated frame
+        let mut lf = Cursor::new(format!("{raw_json}\n").into_bytes());
+        assert_eq!(read_daemon_message(&mut lf).unwrap(), Some(msg.clone()));
+
+        // CRLF-terminated frame
+        let mut crlf = Cursor::new(format!("{raw_json}\r\n").into_bytes());
+        assert_eq!(read_daemon_message(&mut crlf).unwrap(), Some(msg));
+
+        // Clean EOF and whitespace-only lines
+        assert_eq!(read_daemon_message(&mut Cursor::new(b"")).unwrap(), None);
+        assert_eq!(
+            read_daemon_message(&mut Cursor::new(b"   \r\n")).unwrap(),
+            None
+        );
+
+        // Partial/unterminated frame at EOF
+        assert!(matches!(
+            read_daemon_message(&mut Cursor::new(raw_json.as_bytes())),
+            Err(IpcError::UnterminatedFrame)
+        ));
+
+        // Oversized frame
+        let mut big = vec![b'x'; MAX_IPC_FRAME_SIZE];
+        big.push(b'\n');
+        assert!(matches!(
+            read_daemon_message(&mut Cursor::new(big)),
+            Err(IpcError::FrameTooLarge)
+        ));
+    }
+
+    #[test]
+    fn test_parse_worker_message_line_rejects_unknown_and_nested_duplicate_keys() {
+        let unk = br#"{"type":"propose_capability","protocol_version":1,"turn_id":"t1","call_id":"c1","capability_name":"sys.cpu.read","parameters":{},"caller":"root"}"#;
+        assert!(matches!(
+            parse_worker_message_line(unk),
+            Err(IpcError::Serialization(_))
+        ));
+
+        let nested_dup = br#"{"type":"propose_capability","protocol_version":1,"turn_id":"t1","call_id":"c1","capability_name":"fs.file.read","parameters":{"path":"a.txt","path":"b.txt"}}"#;
+        assert!(matches!(
+            parse_worker_message_line(nested_dup),
+            Err(IpcError::Serialization(_))
+        ));
     }
 
     #[test]

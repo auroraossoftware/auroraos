@@ -35,8 +35,9 @@ use aurora_worker_launcher::pdeath::{
 };
 use aurora_worker_launcher::reaper::SignalContext;
 use aurora_worker_launcher::rootfs::{
-    construct_and_pivot_rootfs_for_mode, create_unique_sandbox_root, purge_fds_except,
-    purge_setup_fds, validate_and_pin_worker_bundle, validate_sandbox_root, RootfsTarget,
+    construct_and_pivot_rootfs_for_mode_with_tmpfs, create_unique_sandbox_root, purge_fds_except,
+    purge_setup_fds, validate_and_pin_worker_bundle, validate_sandbox_root,
+    validate_tmpfs_scratch_bytes, RootfsTarget, DEFAULT_TMPFS_SCRATCH_BYTES,
 };
 use aurora_worker_launcher::seccomp::{assert_single_threaded, install_stage1_filter};
 use aurora_worker_launcher::sync::{
@@ -85,6 +86,7 @@ struct LauncherConfig {
     sync_fd: Option<RawFd>,
     boot_ack_fd: Option<RawFd>,
     sandbox_root: Option<PathBuf>,
+    tmpfs_scratch_bytes: u64,
     mode: LaunchMode,
 }
 
@@ -137,18 +139,29 @@ fn parse_cli_args() -> Result<LauncherConfig, LauncherError> {
     parse_cli_args_from(env::args().skip(1))
 }
 
+fn require_non_flag_value(flag: &str, val: Option<String>) -> Result<String, LauncherError> {
+    let s = val.ok_or_else(|| LauncherError::InvalidArgs(format!("Missing value for {flag}")))?;
+    if s.is_empty() || s.starts_with('-') {
+        return Err(LauncherError::InvalidArgs(format!(
+            "Invalid value '{s}' for {flag}"
+        )));
+    }
+    Ok(s)
+}
+
 fn parse_cli_args_from<I>(iter: I) -> Result<LauncherConfig, LauncherError>
 where
     I: IntoIterator<Item = String>,
 {
     let mut args = iter.into_iter();
-    let mut strict_mode = true;
+    let mut strict_flag: Option<bool> = None;
     let mut requested_mode: Option<RequestedMode> = None;
     let mut cgroup_gate_fd = None;
     let mut gate_ready_fd = None;
     let mut sync_fd = None;
     let mut boot_ack_fd = None;
     let mut sandbox_root = None;
+    let mut tmpfs_scratch_bytes_arg: Option<u64> = None;
     let mut app_dir = None;
     let mut probe_exe = None;
     let mut probe_args = Vec::new();
@@ -160,12 +173,24 @@ where
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--permissive" => strict_mode = false,
-            "--strict" => strict_mode = true,
+            "--permissive" => {
+                if strict_flag.is_some() {
+                    return Err(LauncherError::InvalidArgs(
+                        "Conflicting or duplicate --strict/--permissive flag specified".to_string(),
+                    ));
+                }
+                strict_flag = Some(false);
+            }
+            "--strict" => {
+                if strict_flag.is_some() {
+                    return Err(LauncherError::InvalidArgs(
+                        "Conflicting or duplicate --strict/--permissive flag specified".to_string(),
+                    ));
+                }
+                strict_flag = Some(true);
+            }
             "--mode" => {
-                let val = args.next().ok_or_else(|| {
-                    LauncherError::InvalidArgs("Missing value for --mode".to_string())
-                })?;
+                let val = require_non_flag_value("--mode", args.next())?;
                 let parsed_mode = match val.as_str() {
                     "production" => RequestedMode::Production,
                     "launcher-probe" => RequestedMode::LauncherProbe,
@@ -194,15 +219,25 @@ where
                 set_unique_arg(&mut boot_ack_fd, fd, "--boot-ack-fd")?;
             }
             "--sandbox-root" => {
-                let p = args.next().ok_or_else(|| {
-                    LauncherError::InvalidArgs("Missing path for --sandbox-root".to_string())
-                })?;
+                let p = require_non_flag_value("--sandbox-root", args.next())?;
                 set_unique_arg(&mut sandbox_root, PathBuf::from(p), "--sandbox-root")?;
             }
-            "--app-dir" => {
-                let p = args.next().ok_or_else(|| {
-                    LauncherError::InvalidArgs("Missing path for --app-dir".to_string())
+            "--tmpfs-scratch-bytes" => {
+                let raw = require_non_flag_value("--tmpfs-scratch-bytes", args.next())?;
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    LauncherError::InvalidArgs(format!(
+                        "Invalid byte count '{raw}' for --tmpfs-scratch-bytes"
+                    ))
                 })?;
+                let validated = validate_tmpfs_scratch_bytes(parsed)?;
+                set_unique_arg(
+                    &mut tmpfs_scratch_bytes_arg,
+                    validated,
+                    "--tmpfs-scratch-bytes",
+                )?;
+            }
+            "--app-dir" => {
+                let p = require_non_flag_value("--app-dir", args.next())?;
                 set_unique_arg(&mut app_dir, PathBuf::from(p), "--app-dir")?;
             }
             "--test-probe-exe" => {
@@ -282,6 +317,9 @@ where
         ack_fd: pdeath_ack_fd,
         go_fd: pdeath_go_fd,
     });
+
+    let strict_mode = strict_flag.unwrap_or(true);
+    let tmpfs_scratch_bytes = tmpfs_scratch_bytes_arg.unwrap_or(DEFAULT_TMPFS_SCRATCH_BYTES);
 
     // In strict mode, if no gate FD was explicitly passed, default to FD 4 (supervisor convention)
     if strict_mode && cgroup_gate_fd.is_none() {
@@ -427,6 +465,7 @@ where
         sync_fd,
         boot_ack_fd,
         sandbox_root,
+        tmpfs_scratch_bytes,
         mode: effective_mode,
     })
 }
@@ -934,11 +973,12 @@ fn main() {
             preserve_fds.push(fd);
         }
 
-        if let Err(e) = construct_and_pivot_rootfs_for_mode(
+        if let Err(e) = construct_and_pivot_rootfs_for_mode_with_tmpfs(
             config.strict_mode,
             &sandbox_host_dir,
             rootfs_target,
             &preserve_fds,
+            config.tmpfs_scratch_bytes,
         ) {
             fail_child_sync(
                 config.sync_fd,
@@ -1591,11 +1631,84 @@ mod tests {
             sync_fd: Some(3),
             boot_ack_fd: Some(5),
             sandbox_root: None,
+            tmpfs_scratch_bytes: DEFAULT_TMPFS_SCRATCH_BYTES,
             mode: LaunchMode::Production {
                 app_dir: PathBuf::from("/usr/lib/aurora-ai"),
             },
         };
         assert!(validate_production_descriptors_open(&cfg_closed_gate).is_err());
+
+        // Conflicting / duplicate --strict and --permissive rejected (F-07)
+        for pair in [
+            ["--strict", "--permissive"],
+            ["--permissive", "--strict"],
+            ["--strict", "--strict"],
+            ["--permissive", "--permissive"],
+        ] {
+            assert!(parse_cli_args_from(s(&[
+                pair[0],
+                pair[1],
+                "--mode",
+                "production",
+                "--app-dir",
+                "/usr/lib/aurora-ai",
+                "--sync-fd",
+                "3",
+                "--boot-ack-fd",
+                "5",
+            ]))
+            .is_err());
+        }
+
+        // Flag-like value for --app-dir rejected (F-07)
+        assert!(parse_cli_args_from(s(&[
+            "--mode",
+            "production",
+            "--app-dir",
+            "--permissive",
+            "--sync-fd",
+            "3",
+            "--boot-ack-fd",
+            "5",
+        ]))
+        .is_err());
+
+        // --tmpfs-scratch-bytes valid, duplicate, and invalid bounds/alignment (F-05)
+        let cfg_tmpfs = parse_cli_args_from(s(&[
+            "--permissive",
+            "--mode",
+            "production",
+            "--app-dir",
+            "/usr/lib/aurora-ai",
+            "--sync-fd",
+            "3",
+            "--boot-ack-fd",
+            "5",
+            "--tmpfs-scratch-bytes",
+            "33554432",
+        ]))
+        .unwrap();
+        assert_eq!(cfg_tmpfs.tmpfs_scratch_bytes, 32 * 1024 * 1024);
+
+        for bad_bytes in ["0", "4096", "1048577", "268435456", "not-a-num"] {
+            assert!(
+                parse_cli_args_from(s(&[
+                    "--permissive",
+                    "--mode",
+                    "production",
+                    "--app-dir",
+                    "/usr/lib/aurora-ai",
+                    "--sync-fd",
+                    "3",
+                    "--boot-ack-fd",
+                    "5",
+                    "--tmpfs-scratch-bytes",
+                    bad_bytes,
+                ]))
+                .is_err(),
+                "expected invalid --tmpfs-scratch-bytes '{bad_bytes}' to fail"
+            );
+        }
     }
 
     #[test]

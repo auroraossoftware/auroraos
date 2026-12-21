@@ -84,8 +84,16 @@ pub struct SupervisorConfig {
     pub demo_sandbox_path: PathBuf,
     /// Maximum duration to wait for worker startup sync and IPC handshake completion.
     pub handshake_timeout: Duration,
-    /// Read/write timeout on the established IPC socket.
+    /// Per-I/O inactivity timeout on the established IPC socket.
     pub socket_timeout: Duration,
+    /// Absolute monotonic deadline governing an entire active reasoning turn (distinct from
+    /// per-I/O `socket_timeout`). Incoming bytes NEVER extend `turn_timeout`.
+    ///
+    /// Default rationale: M8 baselines measured stub turn latencies of 0.061 ms–1.19 ms (median)
+    /// with up to `max_proposals_per_turn = 20` proposals and `socket_timeout = 5s` per I/O.
+    /// `15s` (`3 × socket_timeout`) accommodates multi-proposal turns under CPU contention while
+    /// bounding slowloris stalls deterministically.
+    pub turn_timeout: Duration,
     /// Maximum number of capability proposals permitted in a single turn (defaults to 20).
     pub max_proposals_per_turn: usize,
     /// Maximum number of consecutive failed replacement attempts before transitioning to Degraded (defaults to 3).
@@ -134,6 +142,7 @@ impl Default for SupervisorConfig {
             demo_sandbox_path,
             handshake_timeout: Duration::from_secs(5),
             socket_timeout: Duration::from_secs(5),
+            turn_timeout: Duration::from_secs(15),
             max_proposals_per_turn: 20,
             max_consecutive_restarts: 3,
             restart_backoff_base: Duration::from_millis(50),
@@ -177,9 +186,15 @@ impl SupervisorConfig {
         self
     }
 
-    /// Sets read/write timeout on the established IPC socket (testability convenience).
+    /// Sets read/write per-I/O inactivity timeout on the established IPC socket.
     pub fn with_socket_timeout(mut self, timeout: Duration) -> Self {
         self.socket_timeout = timeout;
+        self
+    }
+
+    /// Sets the absolute monotonic active-turn deadline (distinct from `socket_timeout`).
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = timeout;
         self
     }
 

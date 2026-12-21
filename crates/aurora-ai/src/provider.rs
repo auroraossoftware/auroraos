@@ -769,6 +769,24 @@ impl FileProvider for MockFileProvider {
     }
 }
 
+/// Internal classification for open/metadata denials inside `SandboxedLocalFileProvider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileOpenDenyReason {
+    HardLinkRejected,
+}
+
+impl FileOpenDenyReason {
+    fn into_execution_error(self) -> CapabilityExecutionError {
+        match self {
+            // Mapped externally to PERMISSION_DENIED to preserve the existing protocol contract.
+            Self::HardLinkRejected => CapabilityExecutionError::new(
+                "PERMISSION_DENIED",
+                "Hard-linked files are not permitted (st_nlink > 1)",
+            ),
+        }
+    }
+}
+
 /// Linux kernel-enforced sandboxed file reader using `openat2`.
 ///
 /// # Security & Containment Architecture
@@ -905,6 +923,12 @@ impl FileProvider for SandboxedLocalFileProvider {
                 "NOT_REGULAR_FILE",
                 "Target path is not a regular file",
             ));
+        }
+
+        // Reject multiply linked files (hard links) against the opened descriptor metadata
+        // (zero TOCTOU window; closes the openat2 pre-existing external hard-link gap).
+        if stat.st_nlink > 1 {
+            return Err(FileOpenDenyReason::HardLinkRejected.into_execution_error());
         }
 
         // Check file size against 64 KiB limit

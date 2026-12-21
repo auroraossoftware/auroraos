@@ -134,11 +134,20 @@ impl SignalContext {
             ));
         }
 
-        // Acknowledge gate readiness if an acknowledgement FD was passed
+        // Acknowledge gate readiness if an acknowledgement FD was passed; fail closed on write error.
         if let Some(rfd) = gate_ready_fd {
             let token = [GATE_READY];
-            let _ = unsafe { libc::write(rfd, token.as_ptr() as *const libc::c_void, 1) };
+            let written = unsafe { libc::write(rfd, token.as_ptr() as *const libc::c_void, 1) };
+            let write_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             unsafe { libc::close(rfd) };
+            if written != 1 {
+                if let Some(gfd) = gate_fd {
+                    unsafe { libc::close(gfd) };
+                }
+                return Err(LauncherError::CgroupGateMissing(format!(
+                    "Failed writing GATE_READY to --gate-ready-fd ({rfd}): written={written}, errno={write_errno}"
+                )));
+            }
         }
 
         let Some(gfd) = gate_fd else {

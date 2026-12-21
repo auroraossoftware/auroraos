@@ -5,9 +5,10 @@
 //!   (`zbus = "5"` blocking API with `async-io` runtime, no `tokio`), reusing one lazy
 //!   `zbus::blocking::Connection` across worker restarts on `WorkerSupervisor`'s `owner_thread_id`,
 //!   and only performs read-only cgroupfs verification under the unit's `ControlGroup`.
-//! - Delegated subtree mode discovers or validates an Aurora-owned cgroup v2 subtree, satisfies
-//!   cgroup v2's no-internal-processes rule via a `supervisor` leaf, writes worker cgroup limits
-//!   and `cgroup.procs` strictly within that delegated subtree, and cleans up via `rmdir`.
+//! - Delegated subtree mode validates an explicitly configured, dedicated, empty cgroup v2
+//!   subtree (never auto-selecting shared session cgroups or migrating foreign PIDs), writes
+//!   per-generation worker cgroup limits and `cgroup.procs` strictly within that delegated subtree,
+//!   and cleans up strictly its own worker leaf via `rmdir`.
 
 use crate::config::{CgroupLimits, SandboxMode};
 use std::collections::HashSet;
@@ -605,26 +606,63 @@ impl DelegatedCgroupBackend {
         self.cgroup_fs_root = root;
     }
 
-    /// Discovers and validates the writable non-root delegated cgroup v2 subtree.
+    /// Validates an explicitly configured, dedicated, empty delegated cgroup v2 subtree.
+    ///
+    /// Security Contract (M10d F-01):
+    /// - Rejects `None` (never auto-selects `/proc/self/cgroup` or shared session/SSH/tmux cgroups).
+    /// - Validates normalized absolute path strictly below `cgroup_fs_root` (no symlinks/`..`).
+    /// - Verifies `CGROUP2_SUPER_MAGIC`, ownership (`0` or `euid`), no world-write (`0o002`),
+    ///   controller availability (`cpu`, `memory`, `pids`), and empty `cgroup.procs`.
+    /// - Never relies on directory name or marker file alone as proof of ownership.
     pub fn discover_delegated_root(&self, explicit: Option<&Path>) -> Result<PathBuf, CgroupError> {
-        let candidate = if let Some(path) = explicit {
-            path.to_path_buf()
-        } else {
-            let content = fs::read_to_string("/proc/self/cgroup").map_err(|e| {
-                CgroupError::Unavailable(format!("cannot read /proc/self/cgroup: {e}"))
-            })?;
-            let rel = parse_self_cgroup_v2(&content).ok_or_else(|| {
-                CgroupError::Unavailable("unified cgroup v2 entry (0::...) missing".to_string())
-            })?;
-            if rel == Path::new("/") {
-                return Err(CgroupError::Unavailable(
-                    "supervisor is in root cgroup '/'; delegated non-root subtree or systemd >= 253 required"
-                        .to_string(),
-                ));
-            }
-            let rel_trimmed = rel.strip_prefix("/").unwrap_or(&rel);
-            self.cgroup_fs_root.join(rel_trimmed)
+        let Some(candidate_raw) = explicit else {
+            return Err(CgroupError::Unavailable(
+                "production delegated mode requires an explicit dedicated delegated_cgroup_root; automatic selection of the current session cgroup is forbidden"
+                    .to_string(),
+            ));
         };
+
+        if !candidate_raw.is_absolute()
+            || candidate_raw.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(CgroupError::Unavailable(format!(
+                "delegated_cgroup_root must be an absolute normalized path: {}",
+                candidate_raw.display()
+            )));
+        }
+        if candidate_raw == self.cgroup_fs_root || !candidate_raw.starts_with(&self.cgroup_fs_root)
+        {
+            return Err(CgroupError::Unavailable(format!(
+                "delegated_cgroup_root {} must be a dedicated non-root descendant of {}",
+                candidate_raw.display(),
+                self.cgroup_fs_root.display()
+            )));
+        }
+
+        // Reject symlink components between cgroup_fs_root and delegated_root.
+        let mut cur = self.cgroup_fs_root.clone();
+        let rel = candidate_raw.strip_prefix(&self.cgroup_fs_root).unwrap();
+        for comp in rel.components() {
+            cur.push(comp);
+            let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                CgroupError::Unavailable(format!(
+                    "cannot inspect delegated cgroup path {}: {e}",
+                    cur.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CgroupError::Unavailable(format!(
+                    "delegated cgroup path component {} must be a real non-symlink directory",
+                    cur.display()
+                )));
+            }
+        }
+        let candidate = candidate_raw.to_path_buf();
 
         if self.enforce_cgroup2_magic {
             let st = rustix::fs::statfs(&candidate).map_err(|e| {
@@ -637,6 +675,26 @@ impl DelegatedCgroupBackend {
                     st.f_type
                 )));
             }
+        }
+
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&candidate).map_err(|e| {
+            CgroupError::Unavailable(format!("stat({}) failed: {e}", candidate.display()))
+        })?;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err(CgroupError::Unavailable(format!(
+                "delegated root {} owned by uid {}, expected 0 or {euid}",
+                candidate.display(),
+                meta.uid()
+            )));
+        }
+        if (meta.mode() & 0o002) != 0 {
+            return Err(CgroupError::Unavailable(format!(
+                "delegated root {} must not be world-writable (mode {:o})",
+                candidate.display(),
+                meta.mode() & 0o7777
+            )));
         }
 
         let controllers_path = candidate.join("cgroup.controllers");
@@ -654,12 +712,23 @@ impl DelegatedCgroupBackend {
             }
         }
 
+        // Enforce direct cgroup.procs emptiness AND recursive cgroup.events `populated 0`.
+        // Note: this is an admission-state check, not a kernel lock; the delegated root must
+        // remain exclusively owned by Aurora's delegated backend.
+        verify_delegated_subtree_empty(&candidate)?;
+
         Ok(candidate)
     }
 
-    /// Satisfies cgroup v2's no-internal-processes rule and enables `+cpu +memory +pids`
-    /// in `<delegated_root>/cgroup.subtree_control`.
+    /// Enables `+cpu +memory +pids` in `<delegated_root>/cgroup.subtree_control` ONLY when
+    /// both `<delegated_root>/cgroup.procs` is empty and `<delegated_root>/cgroup.events`
+    /// reports `populated 0`, and re-verifies emptiness after controller activation.
+    ///
+    /// Security Contract (M10d F-01): Never creates a `supervisor` leaf, never migrates or
+    /// kills foreign/internal PIDs, and never deletes existing empty child cgroups.
     pub fn prepare_subtree(&self, delegated_root: &Path) -> Result<(), CgroupError> {
+        verify_delegated_subtree_empty(delegated_root)?;
+
         let subtree_ctrl_path = delegated_root.join("cgroup.subtree_control");
         let existing_sub = fs::read_to_string(&subtree_ctrl_path).unwrap_or_default();
         let existing_set = parse_controller_list(&existing_sub);
@@ -668,36 +737,6 @@ impl DelegatedCgroupBackend {
             .all(|req| existing_set.contains(*req))
         {
             return Ok(());
-        }
-
-        // Move any internal processes inside `delegated_root/cgroup.procs` into `supervisor` leaf.
-        let root_procs_path = delegated_root.join("cgroup.procs");
-        let procs_raw = fs::read_to_string(&root_procs_path).map_err(|e| {
-            CgroupError::Unavailable(format!("cannot read {}: {e}", root_procs_path.display()))
-        })?;
-        let pids: Vec<&str> = procs_raw
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-
-        if !pids.is_empty() {
-            let supervisor_leaf = delegated_root.join("supervisor");
-            fs::create_dir_all(&supervisor_leaf).map_err(|e| {
-                CgroupError::Unavailable(format!(
-                    "cannot create supervisor leaf {}: {e}",
-                    supervisor_leaf.display()
-                ))
-            })?;
-            let leaf_procs = supervisor_leaf.join("cgroup.procs");
-            for pid in pids {
-                fs::write(&leaf_procs, pid).map_err(|e| {
-                    CgroupError::Unavailable(format!(
-                        "failed moving internal PID {pid} to {}: {e}",
-                        leaf_procs.display()
-                    ))
-                })?;
-            }
         }
 
         // Enable +cpu +memory +pids on delegated_root/cgroup.subtree_control
@@ -726,6 +765,9 @@ impl DelegatedCgroupBackend {
                 )));
             }
         }
+
+        // Post-activation check catches a concurrent population race during setup.
+        verify_delegated_subtree_empty(delegated_root)?;
 
         Ok(())
     }
@@ -994,20 +1036,13 @@ impl CgroupManager {
         }
 
         // Preferred backend: systemd transient scope (systemd >= 253).
+        // Security Contract (M10d F-01): NEVER fall back to implicit discovery of `/proc/self/cgroup`
+        // (shared session/SSH/tmux cgroup). Delegated mode requires explicit `delegated_root`.
         match self.systemd.attach_launcher(pl_pid, generation, limits) {
             Ok(handle) => Ok(Some(handle)),
-            Err(systemd_err) => {
-                // Fallback inside Strict mode only to a valid discovered delegated subtree (never to permissive).
-                match self
-                    .delegated
-                    .attach_launcher(None, pl_pid, generation, limits)
-                {
-                    Ok(handle) => Ok(Some(handle)),
-                    Err(delegated_err) => Err(CgroupError::Unavailable(format!(
-                        "{systemd_err}; delegated subtree unavailable: {delegated_err}"
-                    ))),
-                }
-            }
+            Err(systemd_err) => Err(CgroupError::Unavailable(format!(
+                "{systemd_err}; no explicit dedicated delegated_cgroup_root configured"
+            ))),
         }
     }
 
@@ -1222,7 +1257,121 @@ fn is_cgroup_populated(cgroup_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Explicitly verifies `cgroup.events` exists, parses `populated`, and equals `"0"`.
+/// Strictly parses standard Linux cgroup v2 `cgroup.events` entries:
+/// - Requires **exactly one** `populated <0|1>` entry.
+/// - Accepts an optional `frozen <0|1>` entry (at most once) without confusing it for `populated`.
+/// - Rejects missing/duplicate/malformed `populated` entries and duplicate/malformed `frozen` entries
+///   (including extra tokens or non-binary values).
+/// - Ignores unknown future kernel keys for forward compatibility beyond Linux 5.15.
+pub fn parse_cgroup_events_populated(raw: &str, events_path: &Path) -> Result<bool, String> {
+    let mut found_populated: Option<bool> = None;
+    let mut found_frozen = false;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        match key {
+            "populated" => {
+                let Some(val) = parts.next() else {
+                    return Err(format!(
+                        "malformed 'populated' line (missing value) in {}",
+                        events_path.display()
+                    ));
+                };
+                if parts.next().is_some() {
+                    return Err(format!(
+                        "malformed 'populated' line (unexpected extra token) in {}",
+                        events_path.display()
+                    ));
+                }
+                if found_populated.is_some() {
+                    return Err(format!(
+                        "duplicate 'populated' entry in {}",
+                        events_path.display()
+                    ));
+                }
+                found_populated = Some(match val {
+                    "0" => false,
+                    "1" => true,
+                    other => {
+                        return Err(format!(
+                            "malformed 'populated' value '{other}' in {} (expected '0' or '1')",
+                            events_path.display()
+                        ));
+                    }
+                });
+            }
+            "frozen" => {
+                let Some(val) = parts.next() else {
+                    return Err(format!(
+                        "malformed 'frozen' line (missing value) in {}",
+                        events_path.display()
+                    ));
+                };
+                if parts.next().is_some() {
+                    return Err(format!(
+                        "malformed 'frozen' line (unexpected extra token) in {}",
+                        events_path.display()
+                    ));
+                }
+                if found_frozen {
+                    return Err(format!(
+                        "duplicate 'frozen' entry in {}",
+                        events_path.display()
+                    ));
+                }
+                if val != "0" && val != "1" {
+                    return Err(format!(
+                        "malformed 'frozen' value '{val}' in {} (expected '0' or '1')",
+                        events_path.display()
+                    ));
+                }
+                found_frozen = true;
+            }
+            _ => continue,
+        }
+    }
+    found_populated.ok_or_else(|| format!("missing 'populated' field in {}", events_path.display()))
+}
+
+/// Fail-closed delegated-subtree admission check requiring:
+/// 1. Direct `<dir>/cgroup.procs` is readable and empty.
+/// 2. `<dir>/cgroup.events` is readable and reports exactly one valid `populated 0` entry
+///    (proving no live process exists anywhere in the descendant hierarchy at check time).
+///
+/// Note: `cgroup.events` observation is not a lock; exclusive backend ownership of the
+/// dedicated subtree remains mandatory.
+pub fn verify_delegated_subtree_empty(cgroup_dir: &Path) -> Result<(), CgroupError> {
+    let procs_path = cgroup_dir.join("cgroup.procs");
+    let procs_raw = fs::read_to_string(&procs_path).map_err(|e| {
+        CgroupError::Unavailable(format!("cannot read {}: {e}", procs_path.display()))
+    })?;
+    if procs_raw.lines().any(|l| !l.trim().is_empty()) {
+        return Err(CgroupError::Unavailable(format!(
+            "delegated root {} is populated (non-empty cgroup.procs); refusing to migrate processes",
+            cgroup_dir.display()
+        )));
+    }
+
+    let events_path = cgroup_dir.join("cgroup.events");
+    let events_raw = fs::read_to_string(&events_path).map_err(|e| {
+        CgroupError::Unavailable(format!(
+            "cannot verify recursive empty state via {}: {e}",
+            events_path.display()
+        ))
+    })?;
+    let populated = parse_cgroup_events_populated(&events_raw, &events_path)
+        .map_err(CgroupError::Unavailable)?;
+    if populated {
+        return Err(CgroupError::Unavailable(format!(
+            "delegated root {} is populated (cgroup.events populated 1); refusing populated descendant hierarchy",
+            cgroup_dir.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn verify_cgroup_events_empty(cgroup_dir: &Path) -> Result<(), CgroupError> {
     let events_path = cgroup_dir.join("cgroup.events");
     let raw = fs::read_to_string(&events_path).map_err(|e| {
@@ -1231,21 +1380,14 @@ pub fn verify_cgroup_events_empty(cgroup_dir: &Path) -> Result<(), CgroupError> 
             events_path.display()
         ))
     })?;
-    for line in raw.lines() {
-        let mut parts = line.split_whitespace();
-        if let (Some("populated"), Some(val)) = (parts.next(), parts.next()) {
-            if val == "0" {
-                return Ok(());
-            }
-            return Err(CgroupError::CleanupFailed(format!(
-                "worker cgroup {} remains populated (cgroup.events populated={val})",
-                cgroup_dir.display()
-            )));
-        }
+    let populated =
+        parse_cgroup_events_populated(&raw, &events_path).map_err(CgroupError::CleanupFailed)?;
+    if !populated {
+        return Ok(());
     }
     Err(CgroupError::CleanupFailed(format!(
-        "missing 'populated' field in {}",
-        events_path.display()
+        "worker cgroup {} remains populated (cgroup.events populated=1)",
+        cgroup_dir.display()
     )))
 }
 
@@ -1607,15 +1749,82 @@ mod tests {
         let root = temp_dir("delegated");
         let delegated = root.join("aurora-delegated");
         fs::create_dir_all(&delegated).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&delegated, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fs::write(delegated.join("cgroup.controllers"), "cpu io memory pids\n").unwrap();
         fs::write(delegated.join("cgroup.subtree_control"), "").unwrap();
         fs::write(delegated.join("cgroup.procs"), "101\n102\n").unwrap();
+        fs::write(delegated.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
 
         let backend = DelegatedCgroupBackend::with_test_root(root.clone(), false);
-        backend.prepare_subtree(&delegated).unwrap();
 
-        let sup_procs = fs::read_to_string(delegated.join("supervisor/cgroup.procs")).unwrap();
-        assert!(sup_procs.contains("102"));
+        // M10d F-01: automatic selection (None) MUST be refused.
+        assert!(matches!(
+            backend.discover_delegated_root(None),
+            Err(CgroupError::Unavailable(_))
+        ));
+
+        // M10d F-01: populated delegated root MUST fail closed without moving foreign PIDs!
+        let pop_err = backend.prepare_subtree(&delegated).unwrap_err();
+        assert!(pop_err.to_string().contains("populated"), "err={pop_err}");
+        assert!(!delegated.join("supervisor").exists());
+        assert_eq!(
+            fs::read_to_string(delegated.join("cgroup.procs")).unwrap(),
+            "101\n102\n"
+        );
+        let pop_disc = backend
+            .discover_delegated_root(Some(&delegated))
+            .unwrap_err();
+        assert!(pop_disc.to_string().contains("populated"), "err={pop_disc}");
+
+        // Direct cgroup.procs empty, but recursive cgroup.events populated 1 MUST fail closed!
+        fs::write(delegated.join("cgroup.procs"), "").unwrap();
+        fs::write(delegated.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let rec_disc = backend
+            .discover_delegated_root(Some(&delegated))
+            .unwrap_err();
+        assert!(rec_disc.to_string().contains("populated"), "err={rec_disc}");
+        let rec_prep = backend.prepare_subtree(&delegated).unwrap_err();
+        assert!(rec_prep.to_string().contains("populated"), "err={rec_prep}");
+
+        // Root itself, relative path, and symlinked path MUST be refused.
+        assert!(backend.discover_delegated_root(Some(&root)).is_err());
+        assert!(backend
+            .discover_delegated_root(Some(Path::new("rel/cg")))
+            .is_err());
+        let sym = root.join("sym-delegated");
+        std::os::unix::fs::symlink(&delegated, &sym).unwrap();
+        assert!(backend.discover_delegated_root(Some(&sym)).is_err());
+
+        // Missing or malformed cgroup.events MUST fail closed (never assumed empty).
+        let _ = fs::remove_file(delegated.join("cgroup.events"));
+        assert!(backend.discover_delegated_root(Some(&delegated)).is_err());
+        for bad_events in [
+            "",
+            "frozen 0\n",
+            "populated\n",
+            "populated 2\n",
+            "populated 0 extra\n",
+            "populated 0\npopulated 0\n",
+        ] {
+            fs::write(delegated.join("cgroup.events"), bad_events).unwrap();
+            assert!(
+                backend.discover_delegated_root(Some(&delegated)).is_err(),
+                "expected malformed cgroup.events {bad_events:?} to fail closed"
+            );
+        }
+
+        // Empty dedicated root (direct empty + populated 0) passes even with an empty child dir.
+        let empty_child = delegated.join("empty-child");
+        fs::create_dir(&empty_child).unwrap();
+        fs::write(delegated.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        let validated = backend.discover_delegated_root(Some(&delegated)).unwrap();
+        assert_eq!(validated, delegated);
+        backend.prepare_subtree(&delegated).unwrap();
+        assert!(empty_child.exists());
+        assert!(!delegated.join("supervisor").exists());
         let enabled = fs::read_to_string(delegated.join("cgroup.subtree_control")).unwrap();
         assert!(enabled.contains("+cpu"));
 
@@ -1678,6 +1887,71 @@ mod tests {
         assert!(!worker_dir.exists());
         assert!(delegated.exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_cgroup_events_populated_strict_validation() {
+        let p = Path::new("/mock/cgroup.events");
+        // Standard Linux cgroup v2 formats (5.15+): populated + frozen
+        assert!(!parse_cgroup_events_populated("populated 0\nfrozen 0\n", p).unwrap());
+        assert!(!parse_cgroup_events_populated("populated 0\nfrozen 1\n", p).unwrap());
+        assert!(!parse_cgroup_events_populated("frozen 1\npopulated 0\n", p).unwrap());
+        assert!(!parse_cgroup_events_populated("populated 0\n", p).unwrap());
+        assert!(parse_cgroup_events_populated("populated 1\nfrozen 0\n", p).unwrap());
+        assert!(parse_cgroup_events_populated("frozen 0\npopulated 1\n", p).unwrap());
+        // Unknown future kernel keys are ignored for forward compatibility
+        assert!(
+            !parse_cgroup_events_populated("populated 0\nfrozen 0\nfuture_key 1\n", p).unwrap()
+        );
+
+        for bad in [
+            "",
+            "frozen 0\n",
+            "populated\n",
+            "populated 2\n",
+            "populated -1\n",
+            "populated 0 foo\n",
+            "populated 0\npopulated 1\n",
+            "populated 0\npopulated 0\n",
+            "populated 0\nfrozen\n",
+            "populated 0\nfrozen 2\n",
+            "populated 0\nfrozen 0 extra\n",
+            "populated 0\nfrozen 0\nfrozen 1\n",
+        ] {
+            assert!(
+                parse_cgroup_events_populated(bad, p).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        // End-to-end fixture check through verify_delegated_subtree_empty()
+        let root = temp_dir("events-compat");
+        fs::write(root.join("cgroup.procs"), "").unwrap();
+        for ok_events in [
+            "populated 0\nfrozen 0\n",
+            "populated 0\nfrozen 1\n",
+            "populated 0\n",
+        ] {
+            fs::write(root.join("cgroup.events"), ok_events).unwrap();
+            verify_delegated_subtree_empty(&root)
+                .unwrap_or_else(|e| panic!("expected {ok_events:?} accepted, got {e}"));
+        }
+        for bad_events in [
+            "populated 1\nfrozen 0\n",
+            "populated 0\npopulated 0\n",
+            "frozen 0\n",
+            "populated 2\nfrozen 0\n",
+            "populated 0\nfrozen 2\n",
+            "populated 0\nfrozen 0 extra\n",
+            "populated 0\nfrozen 0\nfrozen 0\n",
+        ] {
+            fs::write(root.join("cgroup.events"), bad_events).unwrap();
+            assert!(
+                verify_delegated_subtree_empty(&root).is_err(),
+                "expected {bad_events:?} rejected by verify_delegated_subtree_empty()"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

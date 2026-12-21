@@ -1,19 +1,26 @@
 //! Seccomp Stage 1 BPF filter construction, verification, and installation.
 //!
-//! Enforces:
+//! Enforces a **default-deny allowlist** (`SECCOMP_RET_KILL_PROCESS` default) in strict
+//! conformance with SEC-REQ-05 and ADR-004 (x86_64 only):
 //! - `AUDIT_ARCH_X86_64` architecture validation and x32 ABI syscall killing.
 //! - `SYS_clone3` -> `ENOSYS` (glibc fallback to `clone`).
 //! - `SYS_clone` full 64-bit `args[0]` four-part validation (upper 32 bits zero, mandatory thread
 //!   flags present, `(flags & ~CLONE_ALLOWED_THREAD_MASK) == 0`, and exit-signal byte zero).
-//! - Unconditional `SECCOMP_RET_KILL_PROCESS` on `fork`, `vfork`, `unshare`, `setns`.
-//! - `EPERM` on socket creation (`socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`,
-//!   `accept4`), message-based descriptor passing (`sendmsg`, `sendmmsg`, `recvmsg`, `recvmmsg`),
-//!   and `io_uring` (`io_uring_setup`, `io_uring_enter`, `io_uring_register`).
+//! - Unconditional `SECCOMP_RET_KILL_PROCESS` on `fork`, `vfork`, `unshare`, `setns`, and all
+//!   unallowlisted syscalls.
+//! - Narrow `EPERM` exceptions for socket/SCM_RIGHTS/io_uring/W^X-alias/introspection syscalls
+//!   (including `socket`/`connect` required by glibc NSS `/var/run/nscd/socket` probing under
+//!   sanitized `env_clean`).
 //! - Full 64-bit `SYS_prctl` policy (`PR_SET_PDEATHSIG` / `PR_CAP_AMBIENT` -> `KILL_PROCESS`,
 //!   `PR_SET_DUMPABLE` allowed strictly for 64-bit `arg2 == 0` and killed otherwise,
-//!   `PR_GET_DUMPABLE` / `PR_SET_NAME` / `PR_GET_NAME` allowed, unapproved options -> `EPERM`).
-//! - Default `SECCOMP_RET_ALLOW`, preserving initial `execve`/`execveat` and `SYS_seccomp` for
+//!   `PR_GET_DUMPABLE` / `PR_GET_MDWE` / `PR_SET_NAME` / `PR_GET_NAME` allowed, others -> `EPERM`).
+//! - Full 64-bit `SYS_seccomp` policy permitting only `SECCOMP_SET_MODE_FILTER | TSYNC` for
 //!   Phase 4 Stage 2 sealing.
+//! - `SYS_prlimit64` allowed strictly for read-only self-query (`arg0 == 0 && arg2 == 0` across
+//!   full 64 bits); all other invocations killed. (Removed entirely in Stage 2.)
+//! - Explicit measured Stage 1 allowlist covering Python 3.12.3 bootstrap, native seal loading,
+//!   and `aurora-dummy-probe` validation. Initial `execve`/`execveat` remain allowed solely in
+//!   Stage 1 and are permanently killed in Stage 2.
 
 use crate::bpf::{BpfBuilder, BPF_AND, BPF_JGE, BPF_JGT};
 use crate::LauncherError;
@@ -32,6 +39,112 @@ pub const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 16;
 pub const SECCOMP_DATA_ARG0_HI_OFFSET: u32 = 20;
 pub const SECCOMP_DATA_ARG1_LO_OFFSET: u32 = 24;
 pub const SECCOMP_DATA_ARG1_HI_OFFSET: u32 = 28;
+pub const SECCOMP_DATA_ARG2_LO_OFFSET: u32 = 32;
+pub const SECCOMP_DATA_ARG2_HI_OFFSET: u32 = 36;
+
+/// Measured Stage 1 allowlist (x86_64 Linux 6.8, Python 3.12.3 bootstrap + `aurora-dummy-probe`).
+/// Syscalls requiring argument inspection (`clone`, `prctl`, `seccomp`, `prlimit64`) and
+/// `ERRNO` exceptions (`clone3`, `socket`..`userfaultfd`) are handled separately.
+/// `execve`/`execveat` are permitted ONLY in Stage 1 and permanently killed in Stage 2.
+pub const STAGE1_ALLOW_SYSCALLS: &[libc::c_long] = &[
+    // Initial exec & process lifecycle
+    libc::SYS_execve,
+    libc::SYS_execveat,
+    libc::SYS_exit,
+    libc::SYS_exit_group,
+    libc::SYS_getpid,
+    libc::SYS_getppid,
+    libc::SYS_getuid,
+    libc::SYS_geteuid,
+    libc::SYS_getgid,
+    libc::SYS_getegid,
+    libc::SYS_gettid,
+    libc::SYS_kill,
+    libc::SYS_tgkill,
+    libc::SYS_capget,
+    libc::SYS_wait4,
+    // Memory & TLS/thread bootstrap
+    libc::SYS_brk,
+    libc::SYS_mmap,
+    libc::SYS_mprotect,
+    libc::SYS_munmap,
+    libc::SYS_madvise,
+    libc::SYS_arch_prctl,
+    libc::SYS_set_tid_address,
+    libc::SYS_set_robust_list,
+    libc::SYS_rseq,
+    // File/dir I/O & metadata (Landlock enforces exact path permissions)
+    libc::SYS_read,
+    libc::SYS_write,
+    libc::SYS_pread64,
+    libc::SYS_pwrite64,
+    libc::SYS_readv,
+    libc::SYS_writev,
+    libc::SYS_openat,
+    libc::SYS_close,
+    libc::SYS_lseek,
+    libc::SYS_fstat,
+    libc::SYS_newfstatat,
+    libc::SYS_stat,
+    libc::SYS_lstat,
+    libc::SYS_statx,
+    libc::SYS_statfs,
+    libc::SYS_fstatfs,
+    libc::SYS_getdents64,
+    libc::SYS_readlink,
+    libc::SYS_readlinkat,
+    libc::SYS_access,
+    libc::SYS_faccessat,
+    libc::SYS_faccessat2,
+    libc::SYS_getcwd,
+    libc::SYS_dup,
+    libc::SYS_dup2,
+    libc::SYS_dup3,
+    libc::SYS_fcntl,
+    libc::SYS_ioctl,
+    libc::SYS_mkdir,
+    libc::SYS_mkdirat,
+    libc::SYS_unlink,
+    libc::SYS_unlinkat,
+    libc::SYS_rmdir,
+    libc::SYS_rename,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    libc::SYS_ftruncate,
+    libc::SYS_truncate,
+    libc::SYS_fsync,
+    libc::SYS_fdatasync,
+    libc::SYS_chmod,
+    libc::SYS_fchmod,
+    libc::SYS_umask,
+    libc::SYS_utimensat,
+    libc::SYS_pipe,
+    libc::SYS_pipe2,
+    libc::SYS_close_range,
+    // Signals, waiting, timers, scheduling, RNG, and scalar IPC on inherited FD 0
+    libc::SYS_futex,
+    libc::SYS_rt_sigaction,
+    libc::SYS_rt_sigprocmask,
+    libc::SYS_rt_sigreturn,
+    libc::SYS_sigaltstack,
+    libc::SYS_poll,
+    libc::SYS_ppoll,
+    libc::SYS_epoll_create1,
+    libc::SYS_epoll_ctl,
+    libc::SYS_epoll_wait,
+    libc::SYS_epoll_pwait,
+    libc::SYS_clock_gettime,
+    libc::SYS_nanosleep,
+    libc::SYS_clock_nanosleep,
+    libc::SYS_sched_getaffinity,
+    libc::SYS_sched_yield,
+    libc::SYS_getrandom,
+    libc::SYS_getsockname,
+    libc::SYS_getpeername,
+    libc::SYS_recvfrom,
+    libc::SYS_sendto,
+    libc::SYS_shutdown,
+];
 
 /// Mandatory `clone(2)` flags required for all permitted thread creation.
 pub const CLONE_MANDATORY_THREAD_FLAGS: u32 = (libc::CLONE_THREAD
@@ -90,7 +203,7 @@ pub fn assert_single_threaded(context: &str) -> Result<(), LauncherError> {
     Ok(())
 }
 
-/// Builds and validates the complete Seccomp Stage 1 classic BPF filter.
+/// Builds and validates the complete default-deny Seccomp Stage 1 classic BPF filter.
 pub fn build_stage1_filter() -> Result<Vec<libc::sock_filter>, LauncherError> {
     let mut b = BpfBuilder::new();
 
@@ -102,6 +215,7 @@ pub fn build_stage1_filter() -> Result<Vec<libc::sock_filter>, LauncherError> {
     let lbl_prctl = b.new_label();
     let lbl_prctl_set_dumpable = b.new_label();
     let lbl_seccomp = b.new_label();
+    let lbl_prlimit64 = b.new_label();
 
     let jeq = libc::BPF_JEQ as u16;
     let jset = libc::BPF_JSET as u16;
@@ -133,7 +247,8 @@ pub fn build_stage1_filter() -> Result<Vec<libc::sock_filter>, LauncherError> {
             .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
     }
 
-    // 4. Socket, descriptor-passing (SCM_RIGHTS), io_uring, W^X memory-alias/PKU, and introspection/fault denials (EPERM)
+    // 4. Socket (including glibc NSS /var/run/nscd/socket probe), descriptor-passing (SCM_RIGHTS),
+    //    io_uring, W^X memory-alias/PKU, and introspection/fault denials (EPERM)
     for eperm_nr in [
         libc::SYS_socket,
         libc::SYS_socketpair,
@@ -160,19 +275,29 @@ pub fn build_stage1_filter() -> Result<Vec<libc::sock_filter>, LauncherError> {
         libc::SYS_process_vm_writev,
         libc::SYS_process_vm_readv,
         libc::SYS_userfaultfd,
+        libc::SYS_symlink,
+        libc::SYS_symlinkat,
     ] {
         b.jump_if(jeq, eperm_nr as u32, Some(lbl_eperm), None)
             .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
     }
 
-    // 5. Argument-level prctl and seccomp inspection
+    // 5. Argument-level prctl, seccomp, and read-only self prlimit64 inspection
     b.jump_if(jeq, libc::SYS_prctl as u32, Some(lbl_prctl), None)
         .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
     b.jump_if(jeq, libc::SYS_seccomp as u32, Some(lbl_seccomp), None)
         .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    b.jump_if(jeq, libc::SYS_prlimit64 as u32, Some(lbl_prlimit64), None)
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
 
-    // 6. Default allow (preserves initial execve/execveat, fcntl, and scalar IPC)
-    b.jump_to(lbl_allow)
+    // 6. Measured Stage 1 syscall allowlist (SEC-REQ-05 default-deny)
+    for &allow_nr in STAGE1_ALLOW_SYSCALLS {
+        b.jump_if(jeq, allow_nr as u32, Some(lbl_allow), None)
+            .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    }
+
+    // 7. Default-deny: ALL unallowlisted syscalls terminate the process group (KILL_PROCESS)
+    b.jump_to(lbl_kill)
         .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
 
     // --- SYS_clone four-part 64-bit args[0] validation ---
@@ -261,6 +386,27 @@ pub fn build_stage1_filter() -> Result<Vec<libc::sock_filter>, LauncherError> {
         Some(lbl_eperm),
     )
     .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+
+    // --- SYS_prlimit64 read-only self-query only (arg0 == 0 && arg2 == 0, full 64-bit) ---
+    // Required solely by Python 3.12 interpreter initialization; removed entirely in Stage 2.
+    b.bind_label(lbl_prlimit64)
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    b.ld_abs_w(SECCOMP_DATA_ARG0_HI_OFFSET)
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    b.jump_if(jeq, 0, None, Some(lbl_kill))
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    b.ld_abs_w(SECCOMP_DATA_ARG0_LO_OFFSET)
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    b.jump_if(jeq, 0, None, Some(lbl_kill))
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    b.ld_abs_w(SECCOMP_DATA_ARG2_HI_OFFSET)
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    b.jump_if(jeq, 0, None, Some(lbl_kill))
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    b.ld_abs_w(SECCOMP_DATA_ARG2_LO_OFFSET)
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
+    b.jump_if(jeq, 0, Some(lbl_allow), Some(lbl_kill))
+        .map_err(|e| LauncherError::SecurityLock(e.to_string()))?;
 
     // --- Return actions ---
     b.bind_label(lbl_kill)
@@ -907,5 +1053,64 @@ mod tests {
             evaluate_bpf(&prog, &mk_data(libc::SYS_prctl as u32, [39, 0, 0, 0, 0, 0])).unwrap(),
             seccomp_ret_errno(libc::EPERM)
         );
+    }
+
+    #[test]
+    fn test_stage1_default_deny_allowlist_and_prlimit64_policy() {
+        let prog = build_stage1_filter().unwrap();
+
+        // All 22 unallowlisted dangerous/non-essential syscalls -> KILL_PROCESS
+        for nr in [
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_pivot_root,
+            libc::SYS_chroot,
+            libc::SYS_setuid,
+            libc::SYS_setgid,
+            libc::SYS_reboot,
+            libc::SYS_kexec_load,
+            libc::SYS_kcmp,
+            libc::SYS_personality,
+            libc::SYS_perf_event_open,
+            libc::SYS_add_key,
+            libc::SYS_request_key,
+            libc::SYS_keyctl,
+            libc::SYS_open_by_handle_at,
+            libc::SYS_pidfd_open,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_mq_open,
+            libc::SYS_msgget,
+            libc::SYS_semget,
+            libc::SYS_modify_ldt,
+        ] {
+            assert_eq!(
+                evaluate_bpf(&prog, &mk_data(nr as u32, [0; 6])).unwrap(),
+                libc::SECCOMP_RET_KILL_PROCESS,
+                "Expected KILL_PROCESS for unallowlisted syscall {nr}"
+            );
+        }
+
+        // prlimit64: read-only self-query (pid==0, new_limit==0) -> ALLOW; mutation or other pid -> KILL_PROCESS
+        assert_eq!(
+            evaluate_bpf(
+                &prog,
+                &mk_data(libc::SYS_prlimit64 as u32, [0, 7, 0, 0x1000, 0, 0])
+            )
+            .unwrap(),
+            libc::SECCOMP_RET_ALLOW
+        );
+        for bad_args in [
+            [1, 7, 0, 0x1000, 0, 0],
+            [1u64 << 32, 7, 0, 0x1000, 0, 0],
+            [0, 7, 0x2000, 0, 0, 0],
+            [0, 7, 1u64 << 32, 0, 0, 0],
+        ] {
+            assert_eq!(
+                evaluate_bpf(&prog, &mk_data(libc::SYS_prlimit64 as u32, bad_args)).unwrap(),
+                libc::SECCOMP_RET_KILL_PROCESS,
+                "Expected KILL_PROCESS for non-readonly prlimit64 args {bad_args:?}"
+            );
+        }
     }
 }

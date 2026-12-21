@@ -1,5 +1,6 @@
 //! Minimal root filesystem construction, read-only bind mounts, procfs subset=pid, and atomic pivot_root.
 
+use crate::sha256::{to_hex, Sha256};
 use crate::LauncherError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -61,7 +62,36 @@ const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: u16 = 56;
 const ELF64_SHDR_SIZE: u16 = 64;
 
-/// Kernel inode/size/mtime fingerprint captured from a pinned file descriptor.
+/// Scratch `/tmp` tmpfs bounds enforced by `F-05`.
+pub const MIN_TMPFS_SCRATCH_BYTES: u64 = 1024 * 1024; // 1 MiB
+pub const MAX_TMPFS_SCRATCH_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+pub const DEFAULT_TMPFS_SCRATCH_BYTES: u64 = MAX_TMPFS_SCRATCH_BYTES; // 128 MiB
+
+/// Maximum permitted size for a single pinned worker bundle artifact copied into private tmpfs.
+const MAX_BUNDLE_FILE_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
+
+/// Validates a requested `/tmp` scratch tmpfs limit (1 MiB..=128 MiB, page-aligned).
+pub fn validate_tmpfs_scratch_bytes(bytes: u64) -> Result<u64, LauncherError> {
+    if !(MIN_TMPFS_SCRATCH_BYTES..=MAX_TMPFS_SCRATCH_BYTES).contains(&bytes) {
+        return Err(LauncherError::InvalidArgs(format!(
+            "tmpfs_scratch_bytes ({bytes}) must be in range {MIN_TMPFS_SCRATCH_BYTES}..={MAX_TMPFS_SCRATCH_BYTES}"
+        )));
+    }
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return Err(LauncherError::RootfsAssembly(
+            "Unable to query host page size via sysconf(_SC_PAGESIZE)".to_string(),
+        ));
+    }
+    if !bytes.is_multiple_of(page_size as u64) {
+        return Err(LauncherError::InvalidArgs(format!(
+            "tmpfs_scratch_bytes ({bytes}) must be page-aligned (page size {page_size})"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Kernel inode/size/mtime/ctime fingerprint captured from a pinned file descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileIdentity {
     pub dev: u64,
@@ -69,6 +99,8 @@ pub struct FileIdentity {
     pub size: u64,
     pub mtime_sec: i64,
     pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
 }
 
 /// Validated, FD-pinned production worker bundle (`<app_dir>/worker` + required files).
@@ -78,6 +110,7 @@ pub struct PinnedWorkerBundle {
     pub file_fds: [OwnedFd; 5],
     pub worker_id: FileIdentity,
     pub file_ids: [FileIdentity; 5],
+    pub file_sha256: [[u8; 32]; 5],
 }
 
 /// Explicit root filesystem target mode for `construct_and_pivot_rootfs_for_mode`.
@@ -899,7 +932,68 @@ fn identity_from_stat(st: &libc::stat) -> FileIdentity {
         size: st.st_size as u64,
         mtime_sec: st.st_mtime,
         mtime_nsec: st.st_mtime_nsec,
+        ctime_sec: st.st_ctime,
+        ctime_nsec: st.st_ctime_nsec,
     }
+}
+
+/// Computes SHA-256 of an open regular file via `pread` starting at offset 0, enforcing
+/// exact length equality against `expected_size` and `<= MAX_BUNDLE_FILE_BYTES`.
+fn compute_sha256_fd(
+    fd: RawFd,
+    expected_size: u64,
+    label: &str,
+) -> Result<[u8; 32], LauncherError> {
+    if expected_size > MAX_BUNDLE_FILE_BYTES {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Bundle artifact {label} exceeds max permitted size ({expected_size} > {MAX_BUNDLE_FILE_BYTES})"
+        )));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut offset: u64 = 0;
+    loop {
+        let remaining = expected_size.saturating_sub(offset);
+        let to_read = if remaining == 0 {
+            1 // Probe for unexpected growth beyond expected_size
+        } else {
+            remaining.min(buf.len() as u64) as usize
+        };
+        let n = unsafe {
+            libc::pread(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                to_read,
+                offset as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
+            }
+            return Err(LauncherError::RootfsAssembly(format!(
+                "pread failed hashing {label}: errno {errno}"
+            )));
+        }
+        if n == 0 {
+            break;
+        }
+        let got = n as u64;
+        if remaining == 0 {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Bundle artifact {label} grew concurrently during SHA-256 verification"
+            )));
+        }
+        hasher.update(&buf[..n as usize]);
+        offset += got;
+    }
+    if offset != expected_size {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Bundle artifact {label} size changed during SHA-256 verification (read {offset}, expected {expected_size})"
+        )));
+    }
+    Ok(hasher.finalize())
 }
 
 fn verify_no_noexec_on_fd(fd: RawFd, label: &str) -> Result<(), LauncherError> {
@@ -1441,6 +1535,7 @@ fn validate_and_pin_worker_bundle_with_policy(
 
     let mut file_fds_vec = Vec::with_capacity(REQUIRED_WORKER_BUNDLE_FILES.len());
     let mut file_ids_vec = Vec::with_capacity(REQUIRED_WORKER_BUNDLE_FILES.len());
+    let mut file_sha256_vec = Vec::with_capacity(REQUIRED_WORKER_BUNDLE_FILES.len());
 
     for name in REQUIRED_WORKER_BUNDLE_FILES {
         let name_c = CString::new(name).unwrap();
@@ -1451,7 +1546,16 @@ fn validate_and_pin_worker_bundle_with_policy(
         if name == "aurora_seal.so" {
             validate_elf64_shared_object_fd(file_fd.as_raw_fd(), st.st_size as u64, &file_label)?;
         }
-        file_ids_vec.push(identity_from_stat(&st));
+        let id_before = identity_from_stat(&st);
+        let digest = compute_sha256_fd(file_fd.as_raw_fd(), id_before.size, &file_label)?;
+        let st_after = fstat_raw(file_fd.as_raw_fd(), &file_label)?;
+        if identity_from_stat(&st_after) != id_before {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "TOCTOU mismatch on {file_label}: metadata changed during initial SHA-256 verification"
+            )));
+        }
+        file_ids_vec.push(id_before);
+        file_sha256_vec.push(digest);
         file_fds_vec.push(file_fd);
     }
 
@@ -1461,12 +1565,16 @@ fn validate_and_pin_worker_bundle_with_policy(
     let file_ids: [FileIdentity; 5] = file_ids_vec.try_into().map_err(|_| {
         LauncherError::RootfsAssembly("Internal bundle file ID count mismatch".into())
     })?;
+    let file_sha256: [[u8; 32]; 5] = file_sha256_vec.try_into().map_err(|_| {
+        LauncherError::RootfsAssembly("Internal bundle file SHA-256 count mismatch".into())
+    })?;
 
     Ok(PinnedWorkerBundle {
         worker_dir_fd,
         file_fds,
         worker_id,
         file_ids,
+        file_sha256,
     })
 }
 
@@ -1518,6 +1626,14 @@ fn verify_worker_dir_matches_pinned(
         if fid != expected {
             return Err(LauncherError::RootfsAssembly(format!(
                 "TOCTOU mismatch on {file_label}: expected {expected:?}, got {fid:?}"
+            )));
+        }
+        let digest = compute_sha256_fd(fd.as_raw_fd(), fid.size, &file_label)?;
+        if digest != pinned.file_sha256[idx] {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "SHA-256 mismatch on {file_label}: expected {}, got {}",
+                to_hex(&pinned.file_sha256[idx]),
+                to_hex(&digest)
             )));
         }
         if *name == "aurora_seal.so" {
@@ -1576,14 +1692,217 @@ pub fn verify_mounted_worker_bundle(
     verify_worker_dir_matches_pinned(mounted_fd.as_raw_fd(), pinned, &label)
 }
 
-/// Bind-mounts only the FD-pinned `<app_dir>/worker` onto `<sandbox>/app/worker` read-only,
-/// locks `/app` to `0555`, and performs post-mount TOCTOU verification.
+fn copy_and_verify_fd_to_dir(
+    src_fd: RawFd,
+    dst_dir_fd: RawFd,
+    name: &str,
+    expected_id: FileIdentity,
+    expected_sha256: &[u8; 32],
+    mode: libc::mode_t,
+    label: &str,
+) -> Result<(), LauncherError> {
+    if expected_id.size > MAX_BUNDLE_FILE_BYTES {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Bundle artifact {label} exceeds max permitted size ({} > {MAX_BUNDLE_FILE_BYTES})",
+            expected_id.size
+        )));
+    }
+    let name_c = CString::new(name).unwrap();
+    let dst_raw = unsafe {
+        libc::openat(
+            dst_dir_fd,
+            name_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if dst_raw < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::RootfsAssembly(format!(
+            "openat create failed for private bundle file {label}: errno {errno}"
+        )));
+    }
+    let dst_fd = unsafe { OwnedFd::from_raw_fd(dst_raw) };
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut offset: u64 = 0;
+    loop {
+        let remaining = expected_id.size.saturating_sub(offset);
+        let to_read = if remaining == 0 {
+            1
+        } else {
+            remaining.min(buf.len() as u64) as usize
+        };
+        let n = unsafe {
+            libc::pread(
+                src_fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                to_read,
+                offset as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
+            }
+            return Err(LauncherError::RootfsAssembly(format!(
+                "pread failed copying pinned bundle artifact {label}: errno {errno}"
+            )));
+        }
+        if n == 0 {
+            break;
+        }
+        if remaining == 0 {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Pinned bundle artifact {label} grew concurrently during copy"
+            )));
+        }
+        let slice = &buf[..n as usize];
+        hasher.update(slice);
+        let mut written = 0usize;
+        while written < slice.len() {
+            let w = unsafe {
+                libc::write(
+                    dst_fd.as_raw_fd(),
+                    slice[written..].as_ptr() as *const libc::c_void,
+                    slice.len() - written,
+                )
+            };
+            if w < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR {
+                    continue;
+                }
+                return Err(LauncherError::RootfsAssembly(format!(
+                    "write failed copying private bundle artifact {label}: errno {errno}"
+                )));
+            }
+            if w == 0 {
+                return Err(LauncherError::RootfsAssembly(format!(
+                    "zero-byte write copying private bundle artifact {label}"
+                )));
+            }
+            written += w as usize;
+        }
+        offset += n as u64;
+    }
+
+    if offset != expected_id.size {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Pinned bundle artifact {label} truncated during copy (copied {offset}, expected {})",
+            expected_id.size
+        )));
+    }
+    let src_after = fstat_raw(src_fd, label)?;
+    if identity_from_stat(&src_after) != expected_id {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "TOCTOU mismatch on {label}: source metadata changed during private copy"
+        )));
+    }
+    let digest = hasher.finalize();
+    if &digest != expected_sha256 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "SHA-256 mismatch copying {label}: expected {}, got {}",
+            to_hex(expected_sha256),
+            to_hex(&digest)
+        )));
+    }
+    if unsafe { libc::fchmod(dst_fd.as_raw_fd(), mode) } != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::RootfsAssembly(format!(
+            "fchmod({mode:o}) failed on private bundle file {label}: errno {errno}"
+        )));
+    }
+    drop(dst_fd);
+    Ok(())
+}
+
+/// Verifies the private read-only `/app/worker` tmpfs copy against pinned SHA-256 digests,
+/// exact sizes, file allowlist, mount flags (`ST_RDONLY | ST_NOSUID | ST_NODEV` and `!ST_NOEXEC`),
+/// and ELF64 validation of `aurora_seal.so`.
+pub fn verify_private_worker_bundle(
+    mounted_worker_dir: &Path,
+    pinned: &PinnedWorkerBundle,
+) -> Result<(), LauncherError> {
+    let path_c = path_to_cstring(mounted_worker_dir)?;
+    let label = mounted_worker_dir.display().to_string();
+    let mounted_fd = open_dir_nofollow(None, &path_c, &label)?;
+
+    let mut vfs: libc::statvfs = unsafe { mem::zeroed() };
+    if unsafe { libc::fstatvfs(mounted_fd.as_raw_fd(), &mut vfs) } != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::RootfsAssembly(format!(
+            "fstatvfs failed on private {label}: errno {errno}"
+        )));
+    }
+    let required = (libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV) as libc::c_ulong;
+    if (vfs.f_flag & required) != required {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Private bundle {label} missing ro/nosuid/nodev flags (flags: 0x{:x})",
+            vfs.f_flag
+        )));
+    }
+    if (vfs.f_flag & ST_NOEXEC_FLAG) != 0 {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Private bundle {label} unexpectedly has ST_NOEXEC (flags: 0x{:x})",
+            vfs.f_flag
+        )));
+    }
+
+    verify_bundle_allowlist_fd(mounted_fd.as_raw_fd(), &label)?;
+    for (idx, name) in REQUIRED_WORKER_BUNDLE_FILES.iter().enumerate() {
+        let name_c = CString::new(*name).unwrap();
+        let file_label = format!("{label}/{name}");
+        let fd = open_file_nofollow(mounted_fd.as_raw_fd(), &name_c, &file_label)?;
+        let st = fstat_raw(fd.as_raw_fd(), &file_label)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Private bundle {file_label} is not a regular file"
+            )));
+        }
+        if (st.st_mode & 0o022) != 0 {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Private bundle {file_label} has group/world write bits (mode {:o})",
+                st.st_mode & 0o7777
+            )));
+        }
+        let size = st.st_size as u64;
+        if size != pinned.file_ids[idx].size {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Private bundle {file_label} size mismatch: expected {}, got {size}",
+                pinned.file_ids[idx].size
+            )));
+        }
+        let digest = compute_sha256_fd(fd.as_raw_fd(), size, &file_label)?;
+        if digest != pinned.file_sha256[idx] {
+            return Err(LauncherError::RootfsAssembly(format!(
+                "Private bundle {file_label} SHA-256 mismatch: expected {}, got {}",
+                to_hex(&pinned.file_sha256[idx]),
+                to_hex(&digest)
+            )));
+        }
+        if *name == "aurora_seal.so" {
+            validate_elf64_shared_object_fd(fd.as_raw_fd(), size, &file_label)?;
+        }
+    }
+    Ok(())
+}
+
+/// Mounts a private `tmpfs` onto `<sandbox>/app/worker`, copies ONLY the exact SHA-256-verified
+/// bytes from the host-pinned descriptors `pinned.file_fds[0..5]` (closing host bind-mount
+/// mutability races completely), remounts read-only (`MS_RDONLY | MS_NOSUID | MS_NODEV`, keeping
+/// exec allowed for `aurora_seal.so`), locks `/app` and `/app/worker` to `0555`, and verifies
+/// the resulting private bundle.
 fn mount_production_worker_bundle(
     sandbox_path: &Path,
     app_dir: &Path,
     pinned: PinnedWorkerBundle,
 ) -> Result<(), LauncherError> {
+    // Defense-in-depth check that host path still matches pinned identity & hashes before copy.
     let worker_mnt_fd = repin_and_verify_in_mount_ns(app_dir, &pinned)?;
+    drop(worker_mnt_fd);
 
     let sandbox_app = sandbox_path.join("app");
     fs::set_permissions(&sandbox_app, fs::Permissions::from_mode(0o755))
@@ -1591,33 +1910,60 @@ fn mount_production_worker_bundle(
     let sandbox_worker = sandbox_app.join("worker");
     fs::create_dir(&sandbox_worker).map_err(LauncherError::Io)?;
 
-    let fd_src_path = PathBuf::from(format!("/proc/self/fd/{}", worker_mnt_fd.as_raw_fd()));
-    let src_c = path_to_cstring(&fd_src_path)?;
+    // Mount private tmpfs (24 MiB >= 5 * MAX_BUNDLE_FILE_BYTES, nosuid, nodev; NO noexec so dlopen(aurora_seal.so) succeeds).
+    let tmpfs_c =
+        CString::new("tmpfs").map_err(|e| LauncherError::RootfsAssembly(e.to_string()))?;
+    let worker_opts = CString::new("size=24M,mode=0755")
+        .map_err(|e| LauncherError::RootfsAssembly(e.to_string()))?;
     let dst_c = path_to_cstring(&sandbox_worker)?;
-
-    // Non-recursive MS_BIND of the pinned directory FD onto /app/worker only.
     let ret = unsafe {
         libc::mount(
-            src_c.as_ptr(),
+            tmpfs_c.as_ptr(),
             dst_c.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND,
-            std::ptr::null(),
+            tmpfs_c.as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            worker_opts.as_ptr() as *const libc::c_void,
         )
     };
-    let bind_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    drop(worker_mnt_fd);
     if ret != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         return Err(LauncherError::RootfsAssembly(format!(
-            "Pinned bind mount onto {} failed: errno {bind_errno}",
+            "Mount private tmpfs on {} failed: errno {errno}",
             sandbox_worker.display()
         )));
     }
 
+    let dst_dir_fd = open_dir_nofollow(None, &dst_c, &sandbox_worker.display().to_string())?;
+    for (idx, name) in REQUIRED_WORKER_BUNDLE_FILES.iter().enumerate() {
+        let mode: libc::mode_t = if *name == "aurora_seal.so" {
+            0o555
+        } else {
+            0o444
+        };
+        let label = format!("{}/{name}", sandbox_worker.display());
+        copy_and_verify_fd_to_dir(
+            pinned.file_fds[idx].as_raw_fd(),
+            dst_dir_fd.as_raw_fd(),
+            name,
+            pinned.file_ids[idx],
+            &pinned.file_sha256[idx],
+            mode,
+            &label,
+        )?;
+    }
+    if unsafe { libc::fchmod(dst_dir_fd.as_raw_fd(), 0o555) } != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::RootfsAssembly(format!(
+            "fchmod(0555) failed on private bundle dir {}: errno {errno}",
+            sandbox_worker.display()
+        )));
+    }
+    drop(dst_dir_fd);
+
     set_mount_readonly(&sandbox_worker, false, true, true, false)?;
     fs::set_permissions(&sandbox_app, fs::Permissions::from_mode(0o555))
         .map_err(LauncherError::Io)?;
-    verify_mounted_worker_bundle(&sandbox_worker, &pinned)?;
+    verify_private_worker_bundle(&sandbox_worker, &pinned)?;
     drop(pinned);
     Ok(())
 }
@@ -1648,6 +1994,7 @@ pub fn construct_and_pivot_rootfs_with_options(
         probe_exe,
         force_mount_fallback,
         &[],
+        DEFAULT_TMPFS_SCRATCH_BYTES,
     )
 }
 
@@ -1659,6 +2006,24 @@ pub fn construct_and_pivot_rootfs_for_mode(
     target: RootfsTarget<'_>,
     preserve_fds: &[RawFd],
 ) -> Result<(), LauncherError> {
+    construct_and_pivot_rootfs_for_mode_with_tmpfs(
+        strict_mode,
+        sandbox_path,
+        target,
+        preserve_fds,
+        DEFAULT_TMPFS_SCRATCH_BYTES,
+    )
+}
+
+/// Assembles the minimal root filesystem with an explicit validated `/tmp` scratch tmpfs size.
+pub fn construct_and_pivot_rootfs_for_mode_with_tmpfs(
+    strict_mode: bool,
+    sandbox_path: &Path,
+    target: RootfsTarget<'_>,
+    preserve_fds: &[RawFd],
+    tmpfs_scratch_bytes: u64,
+) -> Result<(), LauncherError> {
+    let validated_tmpfs = validate_tmpfs_scratch_bytes(tmpfs_scratch_bytes)?;
     match target {
         RootfsTarget::Production {
             app_dir,
@@ -1671,6 +2036,7 @@ pub fn construct_and_pivot_rootfs_for_mode(
             None,
             false,
             preserve_fds,
+            validated_tmpfs,
         ),
         RootfsTarget::LauncherProbe {
             app_dir,
@@ -1684,6 +2050,7 @@ pub fn construct_and_pivot_rootfs_for_mode(
             Some(probe_exe),
             force_mount_fallback,
             preserve_fds,
+            validated_tmpfs,
         ),
     }
 }
@@ -1691,6 +2058,7 @@ pub fn construct_and_pivot_rootfs_for_mode(
 /// Assembles the minimal root filesystem, procfs, minimal /dev, private /tmp,
 /// executes pivot_root, detaches the old root, and purges setup file descriptors >= 10
 /// (excluding `preserve_fds`).
+#[allow(clippy::too_many_arguments)]
 fn construct_and_pivot_rootfs_impl(
     strict_mode: bool,
     sandbox_path: &Path,
@@ -1699,6 +2067,7 @@ fn construct_and_pivot_rootfs_impl(
     probe_exe: Option<&Path>,
     force_mount_fallback: bool,
     preserve_fds: &[RawFd],
+    tmpfs_scratch_bytes: u64,
 ) -> Result<(), LauncherError> {
     // 1. Ensure private mount propagation on "/"
     let slash = CString::new("/").map_err(|e| LauncherError::RootfsAssembly(e.to_string()))?;
@@ -1880,11 +2249,12 @@ fn construct_and_pivot_rootfs_impl(
     // Symlink /dev/random -> urandom
     symlink("urandom", dev_path.join("random")).map_err(LauncherError::Io)?;
 
-    // 8. Dedicated scratch storage at /tmp (size=128M, mode=0700, nosuid, nodev, noexec)
+    // 8. Dedicated scratch storage at /tmp (validated size, mode=0700, nosuid, nodev, noexec)
     let tmp_path = sandbox_path.join("tmp");
     let tmp_c = path_to_cstring(&tmp_path)?;
-    let tmp_opts = CString::new("size=128M,mode=0700")
-        .map_err(|e| LauncherError::RootfsAssembly(e.to_string()))?;
+    let tmp_opts_str = format!("size={tmpfs_scratch_bytes},mode=0700");
+    let tmp_opts =
+        CString::new(tmp_opts_str).map_err(|e| LauncherError::RootfsAssembly(e.to_string()))?;
     let ret = unsafe {
         libc::mount(
             tmpfs_c.as_ptr(),
@@ -1901,6 +2271,21 @@ fn construct_and_pivot_rootfs_impl(
         )));
     }
     verify_mount_flags(&tmp_path, false, true, true, true, false)?;
+    // Verify effective mounted capacity matches requested tmpfs_scratch_bytes (F-05).
+    let mut tmp_vfs: libc::statvfs = unsafe { mem::zeroed() };
+    if unsafe { libc::statvfs(tmp_c.as_ptr(), &mut tmp_vfs) } != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(LauncherError::RootfsAssembly(format!(
+            "statvfs on /tmp scratch tmpfs failed: errno {errno}"
+        )));
+    }
+    let mounted_bytes = (tmp_vfs.f_blocks as u64).checked_mul(tmp_vfs.f_frsize as u64);
+    if mounted_bytes != Some(tmpfs_scratch_bytes) {
+        return Err(LauncherError::RootfsAssembly(format!(
+            "Mounted /tmp scratch tmpfs size mismatch: requested {tmpfs_scratch_bytes} bytes, got {mounted_bytes:?} (f_blocks={}, f_frsize={})",
+            tmp_vfs.f_blocks, tmp_vfs.f_frsize
+        )));
+    }
 
     // 9. Mount private procfs with subset=pid
     let proc_path = sandbox_path.join("proc");

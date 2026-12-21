@@ -1569,16 +1569,35 @@ fn test_host_live_systemd_strict_scope_and_limits_enforcement() {
     );
 }
 
+fn require_explicit_delegated_root(backend: &DelegatedCgroupBackend) -> PathBuf {
+    let raw = std::env::var("AURORA_M10D_DELEGATED_ROOT").expect(
+        "AURORA_M10D_DELEGATED_ROOT must be set to an explicit dedicated empty cgroup v2 directory",
+    );
+    assert!(
+        !raw.trim().is_empty(),
+        "AURORA_M10D_DELEGATED_ROOT must not be empty"
+    );
+    let path = PathBuf::from(&raw);
+    assert!(
+        path.is_absolute(),
+        "AURORA_M10D_DELEGATED_ROOT must be an absolute path, got: {raw}"
+    );
+    let root = backend
+        .discover_delegated_root(Some(&path))
+        .unwrap_or_else(|e| {
+            panic!("Explicit AURORA_M10D_DELEGATED_ROOT '{raw}' failed validation: {e}")
+        });
+    assert!(root != Path::new("/sys/fs/cgroup"));
+    root
+}
+
 #[test]
-#[ignore = "Host-dependent (VM only): requires writable delegated cgroup v2 subtree and AURORA_ENABLE_DESTRUCTIVE_CGROUP_TESTS=1"]
+#[ignore = "Host-dependent (VM only): requires AURORA_M10D_DELEGATED_ROOT (writable empty delegated cgroup v2 subtree) and AURORA_ENABLE_DESTRUCTIVE_CGROUP_TESTS=1"]
 fn test_host_live_delegated_subtree_containment_and_cleanup() {
     require_destructive_live_cgroup_opt_in();
     let caller = CallerIdentity::principal("live-delegated-test");
     let backend = DelegatedCgroupBackend::new();
-    let root = backend
-        .discover_delegated_root(None)
-        .expect("No writable non-root delegated cgroup v2 subtree on this host");
-    assert!(root != Path::new("/sys/fs/cgroup"));
+    let root = require_explicit_delegated_root(&backend);
 
     // 1. Containment, supervisor leaf / subtree_control activation, limits, CPU/PID/swap checks, shutdown cleanup
     let mut cfg = make_probe_config(SandboxMode::Strict, vec!["phase3-harness", "ready"])

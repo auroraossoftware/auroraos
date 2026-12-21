@@ -10,8 +10,7 @@ use crate::config::{SandboxMode, SupervisorConfig, TestSpawnerConfig};
 use crate::dispatcher::CapabilityDispatcher;
 use crate::identity::CallerIdentity;
 use crate::ipc::{
-    parse_worker_message_line, read_bounded_line_buffered, read_worker_message,
-    send_daemon_message, IpcError, MAX_IPC_FRAME_SIZE,
+    parse_worker_message_line, read_bounded_line_buffered, IpcError, MAX_IPC_FRAME_SIZE,
 };
 use crate::policy::{PolicyDecision, PolicyEngine};
 use crate::stderr_drain::StderrDrain;
@@ -24,7 +23,9 @@ use aurora_protocol::{
     CapabilityResult, DaemonToWorkerMessage, Handshake, HandshakeResponse, HandshakeStatus,
     ProposeCapability, WorkerToDaemonMessage, CURRENT_PROTOCOL_VERSION,
 };
-use aurora_worker_launcher::rootfs::{CANONICAL_PRODUCTION_APP_DIR, REQUIRED_WORKER_BUNDLE_FILES};
+use aurora_worker_launcher::rootfs::{
+    validate_tmpfs_scratch_bytes, CANONICAL_PRODUCTION_APP_DIR, REQUIRED_WORKER_BUNDLE_FILES,
+};
 use aurora_worker_launcher::GATE_CONTINUE;
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -511,7 +512,15 @@ fn validate_launcher_executable(path: &Path, label: &str) -> Result<(), Supervis
             path.display()
         ))
     })?;
-    if unsafe { libc::access(path_c.as_ptr(), libc::X_OK) } != 0 {
+    if unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            path_c.as_ptr(),
+            libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    } != 0
+    {
         let err = std::io::Error::last_os_error();
         return Err(SupervisorError::SandboxUnavailable(format!(
             "{label} {} is not executable by current user: {err}",
@@ -1104,6 +1113,19 @@ impl WorkerSupervisor {
 
         let (mode_arg, resolved_app_dir) = self.launcher_mode_and_app_dir()?;
 
+        let tmpfs_scratch_bytes = validate_tmpfs_scratch_bytes(
+            self.config.cgroup_limits.tmpfs_scratch_bytes,
+        )
+        .map_err(|e| {
+            SupervisorError::SandboxUnavailable(format!("invalid tmpfs_scratch_bytes: {e}"))
+        })?;
+        if tmpfs_scratch_bytes > self.config.cgroup_limits.memory_max {
+            return Err(SupervisorError::SandboxUnavailable(format!(
+                "tmpfs_scratch_bytes ({tmpfs_scratch_bytes}) exceeds cgroup memory_max ({})",
+                self.config.cgroup_limits.memory_max
+            )));
+        }
+
         let mut cmd = Command::new(launcher_path);
         cmd.arg("--mode").arg(mode_arg);
         cmd.arg(match self.config.sandbox_mode {
@@ -1114,6 +1136,8 @@ impl WorkerSupervisor {
         cmd.arg("--sync-fd").arg("3");
         cmd.arg("--cgroup-gate-fd").arg("4");
         cmd.arg("--boot-ack-fd").arg("5");
+        cmd.arg("--tmpfs-scratch-bytes")
+            .arg(tmpfs_scratch_bytes.to_string());
 
         if let Some(app_dir) = resolved_app_dir {
             cmd.arg("--app-dir").arg(app_dir);
@@ -1727,7 +1751,7 @@ impl WorkerSupervisor {
         Ok(())
     }
 
-    fn is_raw_pidfd_alive(raw_fd: RawFd) -> bool {
+    fn is_raw_pidfd_alive(raw_fd: RawFd) -> Result<bool, std::io::Error> {
         let mut pfd = libc::pollfd {
             fd: raw_fd,
             events: libc::POLLIN,
@@ -1737,12 +1761,16 @@ impl WorkerSupervisor {
             pfd.revents = 0;
             let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
             if ret < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                return false;
+                return Err(err);
             }
-            return ret == 0;
+            if (pfd.revents & libc::POLLNVAL) != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+            return Ok(ret == 0);
         }
     }
 
@@ -1767,21 +1795,23 @@ impl WorkerSupervisor {
             }
         }
         if let Some((pl_fd, pw_fd)) = pidfds {
-            if !Self::is_raw_pidfd_alive(pl_fd) || !Self::is_raw_pidfd_alive(pw_fd) {
+            if !Self::is_raw_pidfd_alive(pl_fd).map_err(SupervisorError::Io)?
+                || !Self::is_raw_pidfd_alive(pw_fd).map_err(SupervisorError::Io)?
+            {
                 return Err(SupervisorError::WorkerPrematureExit(
                     self.nonblocking_child_exit_code(),
                 ));
             }
         }
         if let Some(ref pidfd_l) = self.launcher_pidfd {
-            if !is_pidfd_alive(pidfd_l).unwrap_or(false) {
+            if !is_pidfd_alive(pidfd_l).map_err(SupervisorError::Io)? {
                 return Err(SupervisorError::WorkerPrematureExit(
                     self.nonblocking_child_exit_code(),
                 ));
             }
         }
         if let Some(ref cw) = self.confined_worker {
-            if !is_pidfd_alive(&cw.worker_pidfd).unwrap_or(false) {
+            if !is_pidfd_alive(&cw.worker_pidfd).map_err(SupervisorError::Io)? {
                 return Err(SupervisorError::WorkerPrematureExit(
                     self.nonblocking_child_exit_code(),
                 ));
@@ -2472,9 +2502,26 @@ impl WorkerSupervisor {
         };
 
         let mut completed_proposals: Vec<String> = Vec::new();
+        let turn_deadline = Instant::now() + self.config.turn_timeout;
+        let ipc_pidfds = match (
+            self.launcher_pidfd.as_ref().map(|f| f.as_raw_fd()),
+            self.confined_worker
+                .as_ref()
+                .map(|w| w.worker_pidfd.as_raw_fd()),
+        ) {
+            (Some(pl), Some(pw)) => Some((pl, pw)),
+            (Some(pl), None) => Some((pl, pl)),
+            (None, Some(pw)) => Some((pw, pw)),
+            (None, None) => None,
+        };
 
-        let writer = match self.writer.as_mut() {
-            Some(w) => w,
+        let daemon_raw = match self.writer.as_ref() {
+            Some(w) => {
+                if let Err(e) = w.set_nonblocking(true) {
+                    return Err((SupervisorError::Io(e), completed_proposals));
+                }
+                w.as_raw_fd()
+            }
             None => {
                 return Err((
                     SupervisorError::Ipc(IpcError::ConnectionClosed),
@@ -2483,63 +2530,55 @@ impl WorkerSupervisor {
             }
         };
 
-        if let Err(e) = send_daemon_message(writer, &DaemonToWorkerMessage::RequestTurn(request)) {
-            return Err((SupervisorError::Ipc(e), completed_proposals));
+        let mut req_payload = match serde_json::to_vec(&DaemonToWorkerMessage::RequestTurn(request))
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return Err((
+                    SupervisorError::Ipc(IpcError::Serialization(e)),
+                    completed_proposals,
+                ))
+            }
+        };
+        if req_payload.len() + 1 > MAX_IPC_FRAME_SIZE {
+            return Err((
+                SupervisorError::Ipc(IpcError::FrameTooLarge),
+                completed_proposals,
+            ));
+        }
+        req_payload.push(b'\n');
+
+        let send_deadline = turn_deadline.min(Instant::now() + self.config.socket_timeout);
+        if let Err(e) = self.send_all_ipc_until(daemon_raw, &req_payload, send_deadline, ipc_pidfds)
+        {
+            let mapped = match e {
+                SupervisorError::HandshakeTimeout => SupervisorError::Ipc(IpcError::Io(
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "IPC turn write timed out"),
+                )),
+                other => other,
+            };
+            return Err((mapped, completed_proposals));
         }
 
         let mut turn_proposals_count: usize = 0;
+        let mut seen_call_ids: BTreeSet<String> = BTreeSet::new();
+        let mut pending_read: Vec<u8> = Vec::new();
 
         loop {
-            if let Some(ref writer) = self.writer {
-                let mut pfds = [
-                    libc::pollfd {
-                        fd: writer.as_raw_fd(),
-                        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: self.signalfd.unwrap_or(-1),
-                        events: if self.signalfd.is_some() {
-                            libc::POLLIN
-                        } else {
-                            0
-                        },
-                        revents: 0,
-                    },
-                ];
-                let nfds = if self.signalfd.is_some() { 2 } else { 1 };
-                let timeout_ms =
-                    self.config.socket_timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-
-                let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
-                if ret < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::EINTR) {
-                        return Err((SupervisorError::Interrupted, completed_proposals));
-                    }
-                } else if ret == 0 {
-                    return Err((
-                        SupervisorError::Ipc(IpcError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "IPC turn wait timed out",
-                        ))),
-                        completed_proposals,
-                    ));
-                } else if self.signalfd.is_some() && (pfds[1].revents & libc::POLLIN) != 0 {
-                    let sfd = pfds[1].fd;
-                    let mut siginfo: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
-                    let _ = unsafe {
-                        libc::read(
-                            sfd,
-                            &mut siginfo as *mut _ as *mut libc::c_void,
-                            std::mem::size_of::<libc::signalfd_siginfo>(),
-                        )
-                    };
-                    return Err((SupervisorError::Interrupted, completed_proposals));
-                }
+            if Self::drain_signalfd_if_pending(self.signalfd) {
+                return Err((SupervisorError::Interrupted, completed_proposals));
+            }
+            if Instant::now() >= turn_deadline {
+                return Err((
+                    SupervisorError::Ipc(IpcError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "active turn deadline expired",
+                    ))),
+                    completed_proposals,
+                ));
             }
 
-            let res = {
+            let read_res = {
                 let reader = match self.reader.as_mut() {
                     Some(r) => r,
                     None => {
@@ -2549,17 +2588,52 @@ impl WorkerSupervisor {
                         ))
                     }
                 };
-                read_worker_message(reader)
+                read_bounded_line_buffered(reader, &mut pending_read, MAX_IPC_FRAME_SIZE)
             };
 
-            let msg = match res {
-                Ok(Some(msg)) => msg,
+            let line_bytes = match read_res {
+                Ok(Some(line)) => line,
                 Ok(None) => {
                     return Err((
                         SupervisorError::Ipc(IpcError::ConnectionClosed),
                         completed_proposals,
                     ));
                 }
+                Err(IpcError::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let io_deadline =
+                        turn_deadline.min(Instant::now() + self.config.socket_timeout);
+                    match self.poll_ipc_fd_until(
+                        daemon_raw,
+                        libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                        io_deadline,
+                        ipc_pidfds,
+                    ) {
+                        Ok(_) => continue,
+                        Err(SupervisorError::HandshakeTimeout) => {
+                            let msg = if Instant::now() >= turn_deadline {
+                                "active turn deadline expired"
+                            } else {
+                                "IPC turn wait timed out"
+                            };
+                            return Err((
+                                SupervisorError::Ipc(IpcError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    msg,
+                                ))),
+                                completed_proposals,
+                            ));
+                        }
+                        Err(e) => return Err((e, completed_proposals)),
+                    }
+                }
+                Err(e) => {
+                    return Err((SupervisorError::Ipc(e), completed_proposals));
+                }
+            };
+
+            let msg = match parse_worker_message_line(&line_bytes) {
+                Ok(Some(msg)) => msg,
+                Ok(None) => continue,
                 Err(e) => {
                     return Err((SupervisorError::Ipc(e), completed_proposals));
                 }
@@ -2598,24 +2672,65 @@ impl WorkerSupervisor {
                         ));
                     }
 
+                    if proposal.call_id.trim().is_empty() {
+                        return Err((
+                            SupervisorError::UnexpectedMessage(
+                                "Proposal call_id must not be empty".to_string(),
+                            ),
+                            completed_proposals,
+                        ));
+                    }
+                    if !seen_call_ids.insert(proposal.call_id.clone()) {
+                        return Err((
+                            SupervisorError::UnexpectedMessage(format!(
+                                "Duplicate proposal call_id '{}' within turn '{turn_id}'",
+                                proposal.call_id
+                            )),
+                            completed_proposals,
+                        ));
+                    }
+
                     let cap_name = proposal.capability_name.clone();
                     let outcome = self.dispatcher.execute_proposal(caller, &proposal);
                     completed_proposals.push(cap_name);
 
-                    let writer = match self.writer.as_mut() {
-                        Some(w) => w,
-                        None => {
-                            return Err((
-                                SupervisorError::Ipc(IpcError::ConnectionClosed),
-                                completed_proposals,
-                            ))
-                        }
-                    };
-                    if let Err(e) = send_daemon_message(
-                        writer,
-                        &DaemonToWorkerMessage::CapabilityResult(outcome),
+                    let mut res_payload =
+                        match serde_json::to_vec(&DaemonToWorkerMessage::CapabilityResult(outcome))
+                        {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return Err((
+                                    SupervisorError::Ipc(IpcError::Serialization(e)),
+                                    completed_proposals,
+                                ))
+                            }
+                        };
+                    if res_payload.len() + 1 > MAX_IPC_FRAME_SIZE {
+                        return Err((
+                            SupervisorError::Ipc(IpcError::FrameTooLarge),
+                            completed_proposals,
+                        ));
+                    }
+                    res_payload.push(b'\n');
+
+                    let write_deadline =
+                        turn_deadline.min(Instant::now() + self.config.socket_timeout);
+                    if let Err(e) = self.send_all_ipc_until(
+                        daemon_raw,
+                        &res_payload,
+                        write_deadline,
+                        ipc_pidfds,
                     ) {
-                        return Err((SupervisorError::Ipc(e), completed_proposals));
+                        let mapped = match e {
+                            SupervisorError::HandshakeTimeout => {
+                                SupervisorError::Ipc(IpcError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "IPC capability result write timed out",
+                                )))
+                            }
+                            other => other,
+                        };
+                        return Err((mapped, completed_proposals));
                     }
                 }
                 WorkerToDaemonMessage::CompleteTurn(complete_turn) => {
