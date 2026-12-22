@@ -2,7 +2,7 @@
 
 * **Status:** Living Document
 * **Authoritative Architecture Context:** [ADR-001](decisions/0001-core-daemon-and-worker-runtime-architecture.md), [ADR-002](decisions/0002-capability-and-permission-architecture.md), and [Vertical Slice Prototype Design](vertical-slice-prototype-design.md)
-* **Current Progress:** Milestones 1–9 Complete; Milestone 10 in Progress (M10a, M10b, and M10c Complete & Accepted — Phase 4 Gates 0–3, 4a, 4b, & 4c Accepted 2026-12-19; M10d Remaining)
+* **Current Progress:** Milestones 1–9 Complete; Milestone 10 in Progress (M10a, M10b, and M10c Complete & Accepted — Phase 4 Gates 0–3, 4a, 4b, & 4c Accepted 2026-12-19; M10d In Progress — Env A/B/C Complete, Env D Audit Report Drafted [`docs/audit-m10d.md`](audit-m10d.md), Pending Final Sign-Off / Criterion 9)
 
 ---
 
@@ -31,7 +31,7 @@ The milestones documented below track prototype implementation progress against 
 | **M7** | Security, Rejection & Fault Containment Tests | **Complete** (Reconciled Prototype Scope) | Adversarial test harness, non-destructive socket pre-checking, fail-closed invalidation, and documented threat-model boundaries. |
 | **M8** | System Audit & Performance Baselines | **Complete** | End-to-end audit, performance baselines, proposal flood protection, and proposed ADR-003. |
 | **M9** | Reliable IPC & Worker Lifecycle Management | **Complete** | Anonymous socketpair IPC, low-descriptor safety, lazy recovery with bounded restarts, PR_SET_PDEATHSIG child containment, orderly shutdown ladder. |
-| **M10** | Operating-System-Enforced Worker Sandboxing | **In Progress** (M10a, M10b, & M10c Complete & Accepted; M10d Planned) | Process confinement: pre-exec isolation, Landlock filesystem controls, Seccomp-BPF, cgroups v2, network disconnection. |
+| **M10** | Operating-System-Enforced Worker Sandboxing | **In Progress** (M10a, M10b, & M10c Complete & Accepted; M10d Env A/B/C Complete, Env D Report Drafted — Pending Sign-Off) | Process confinement: pre-exec isolation, Landlock filesystem controls, Seccomp-BPF, cgroups v2, network disconnection. |
 
 ---
 
@@ -532,7 +532,7 @@ The milestones documented below track prototype implementation progress against 
 
 ## 5. Milestone 10: Operating-System-Enforced Worker Sandboxing & Security Boundaries
 
-* **Status:** In Progress (Sub-milestones M10a, M10b, and M10c Complete & Accepted — M10c Phase 4 Gates 0–3, 4a, 4b, & 4c Accepted 2026-12-19; M10d Planned)
+* **Status:** In Progress (Sub-milestones M10a, M10b, and M10c Complete & Accepted — M10c Phase 4 Gates 0–3, 4a, 4b, & 4c Accepted 2026-12-19; M10d In Progress — Environments A, B, and C Complete, Environment D Audit Report Drafted — Pending Final Sign-Off)
 * **Objective:** "If the Python AI worker is completely compromised, it must not gain unrestricted access to the host system. It must operate within an explicitly defined, operating-system-enforced security boundary."
 * **Execution Strategy:** Divided into four strictly sequential sub-milestones:
 
@@ -624,16 +624,27 @@ The milestones documented below track prototype implementation progress against 
 ---
 
 ### Sub-milestone M10d: Adversarial Testing and Security Audit
-* **Status:** Planned
-* **Purpose:** Execute a comprehensive adversarial security test harness from inside the confined worker process to rigorously verify all SEC-REQ requirements, conduct a penetration audit, and verify regression safety across all capabilities.
-* **Planned Deliverables:**
-  * Adversarial security test suite verifying:
-    - Attempted read of user `$HOME` or `/etc` returns `EACCES` / `EPERM`.
-    - Attempted write outside scratch directory returns `EACCES` / `EPERM`.
-    - Attempted network socket creation (`AF_INET`/`AF_INET6`) returns `EPERM`.
-    - Attempted process creation beyond cgroup limit fails.
-    - Attempted `execve` or `ptrace` fails.
-    - Attempted access to closed file descriptors ($\ge 3$) fails (`EBADF`).
-  * Descriptor leak invariance test suite under sandboxing.
-  * Full regression test pass across all 4 capabilities (`sys.cpu.read`, `sys.memory.read`, `proc.list`, `fs.file.read`).
-  * Milestone 10 Comprehensive Security Audit Report.
+* **Status:** In Progress — Environments A, B, and C Complete (Env C CloudLab Live Verification PASS 2026-12-22); Environment D Final Security Audit Report Drafted ([`docs/audit-m10d.md`](audit-m10d.md)) — **Pending Final Sign-Off (Criterion 9 Open)**
+* **Purpose:** Execute a comprehensive adversarial security test harness from inside the confined worker process to rigorously verify all SEC-REQ requirements, remediate confirmed weaknesses, perform strict live cgroup verification on CloudLab, and produce the final security audit report.
+* **Completed Work (Distinguishing Container/Mock vs. Actual CloudLab Live Evidence):**
+  * **Environment A (Container / Non-Destructive Adversarial Verification — Complete 2026-12-21):** Disposable adversarial worker verification and empirical Python 3.12+ syscall inventory (non-destructive container/permissive evidence, distinct from CloudLab strict live runs).
+  * **Environment B (Container / Non-Destructive Remediation — Complete 2026-12-21):** Implemented remediations for `F-01`–`F-11` and Decision 6 (delegated empty-root contract, default-deny Seccomp Stage 1/2 allowlists, nonblocking `turn_timeout`, CloudLab 3-scope harness, `tmpfs_scratch_bytes` wiring + `statvfs` check, terminal output sanitization, CLI/IPC/call_id hardening, private RO `tmpfs` bundle copy with pure-Rust SHA-256/`ctime`, and `HardLinkRejected` $\to$ `PERMISSION_DENIED`) with non-destructive container/mock verification.
+  * **Environment C (Actual CloudLab VM Strict Live Verification — Complete 2026-12-22):**
+    - *Host & Revision:* `hp098.utah.cloudlab.us`, Ubuntu 24.04.5 LTS, `Linux 6.8.0-149-generic`, systemd `255.4`, branch `m10d-cloudlab-verification`, Git HEAD `4ed786cf1c2e49ef871bea7c23850f3973d7f8d7`.
+    - *Build Evidence (CloudLab):* Worker native build passed; worker Python tests **52 passed**; Cargo workspace test build passed; Cargo integration test compilation passed.
+    - *Live Batch:* `batch-20261222T144110Z-12827` — **PASS** (**6 passed, 0 failed**, all 6 cleanup outcomes **`CLEAN`**, **0** automatic retries; exit code `0` for all 6 tests):
+      1. `adv_e4_direct_launcher_wtermsig_verification` (`delegated`, exit `0`, `CLEAN`)
+      2. `adv_e4_live_five_cycle_abnormal_teardown_and_cleanup` (`delegated`, exit `0`, `CLEAN`)
+      3. `test_gate4c_host_live_delegated_strict_production_containment_and_stress` (`delegated`, exit `0`, `CLEAN`)
+      4. `test_host_live_delegated_subtree_containment_and_cleanup` (`delegated`, exit `0`, `CLEAN`)
+      5. `test_gate4c_host_live_systemd_strict_production_containment_and_stress` (`systemd`, exit `0`, `CLEAN`)
+      6. `test_host_live_systemd_strict_scope_and_limits_enforcement` (`systemd`, exit `0`, `CLEAN`)
+    - *Preserved Prior Live Evidence:* Previous successful `ADV-E1` and `ADV-E3` evidence preserved without rerunning either test.
+    - *Evidence Paths:* `/users/ai_os/aurora-m10d-logs/env-c-batch-20261222T144110Z/` and `/users/ai_os/aurora-m10d-logs/env-c-batch-20261222T144110Z/final-diagnostics.txt`.
+    - *Final Host State:* Delegated root `cgroup.procs` empty; `cgroup.events` `populated=0`, `frozen=0`; `cpu`, `memory`, `pids` available and enabled; no descendant cgroups; no external sentinel; no active Aurora runner/watchdog/worker scopes; no lock owner or quarantine marker.
+    - *Boundary Qualification:* Actual CloudLab live evidence above is separate from container/mock Environment A/B verification. This record makes **no** claim of independent third-party security certification or reproducible-build attestation.
+  * **Environment D (Final Security Audit Report — Drafted 2026-12-22, Pending Sign-Off):** Consolidated audit report at [`docs/audit-m10d.md`](audit-m10d.md) covering architecture, methodology, source-verified Stage 1/2 Seccomp comparison (`F-02`/`TQ-05`), `F-01`–`F-11`, Decision 6, `F-12`, residual risks, fail-closed guarantees, full probe evidence matrix (`ADV-A1`–`ADV-H1` separating Env A/B container/permissive vs. Env C CloudLab strict live), Section 13 acceptance criteria review, and assessment of the three preserved uncommitted files.
+* **Remaining Items Before Formal M10d Acceptance:**
+  * Close Section 13 **Criterion 9** (dispose of/commit the 3 uncommitted files on `m10d-cloudlab-verification` and record `clippy`, `rustfmt --check`, `make -C worker test`, and `git diff --check` against the final committed revision).
+  * Maintainer review and formal sign-off on [`docs/audit-m10d.md`](audit-m10d.md), including Criterion 3/6 artifact caveats (no raw `syscall_inventory.json`, raw Env A/B logs, or exact prior `ADV-E1`/`ADV-E3` log paths stored in-repo; non-cgroup probes retained as Env A/B container/permissive evidence). No third-party certification or reproducible-build attestation is claimed.
+* **Reference Plan & Audit Report:** [`docs/plans/m10/m10d-plan.md`](plans/m10/m10d-plan.md), [`docs/audit-m10d.md`](audit-m10d.md)

@@ -428,10 +428,25 @@ def cmd_tmpfs_quota(limit_mb):
 
 def main(argv=None):
     del argv
-    sock = socket.socket(fileno=0)
-    devnull = os.open("/dev/null", os.O_RDWR)
-    os.dup2(devnull, 0)
-    os.close(devnull)
+    sock = socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        old_stdin = sys.stdin
+        if old_stdin is not None:
+            try:
+                old_stdin.close()
+            except Exception:
+                pass
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        if devnull != 0:
+            os.dup2(devnull, 0)
+            os.close(devnull)
+        sys.stdin = open(0, "r", closefd=False)
+    except BaseException:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
     rfile = sock.makefile("rb")
     wfile = sock.makefile("wb")
     try:

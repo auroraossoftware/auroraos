@@ -1,9 +1,10 @@
 # Milestone 10d Plan: Adversarial Testing and Security Audit
 
-* **Plan Status:** Environment B Remediations Implemented & Non-Destructively Verified — Ready for Environment C (CloudLab VM)
-* **Execution Status:** Environment A Complete; Environment B Implemented (No destructive Environment C testing performed; M10d NOT yet accepted)
+* **Plan Status:** Environments A, B, and C Complete; Environment D Final Security Audit Report Drafted — **Pending Final Sign-Off (Criterion 9 Open)**
+* **Execution Status:** Environment A Complete; Environment B Complete (Non-Destructive Verification); Environment C Live Verification Complete on CloudLab VM (2026-12-22, Batch `batch-20261222T144110Z-12827` PASS, prior `ADV-E1`/`ADV-E3` preserved); Environment D Audit Report Drafted at [docs/audit-m10d.md](../../audit-m10d.md) (M10d **NOT** yet formally accepted — Criterion 9 open)
 * **Date:** 2026-12-21
-* **Verified Baseline:** `main` @ `dda564c7c37d62267dbf73fd8cb982beefa16f93` (clean working tree; synchronized with `origin/main` @ `dda564c7c37d62267dbf73fd8cb982beefa16f93`)
+* **Last Updated:** 2026-12-22
+* **Verified Baseline:** `main` @ `dda564c7c37d62267dbf73fd8cb982beefa16f93` (planning baseline); Environment C CloudLab verification ran on branch `m10d-cloudlab-verification` @ `4ed786cf1c2e49ef871bea7c23850f3973d7f8d7`
 * **Authoritative Architecture Context:**
   - [ADR-001: Core Daemon Language, Initial Worker Runtime, and Process Boundary](../../decisions/0001-core-daemon-and-worker-runtime-architecture.md)
   - [ADR-002: Capability and Permission Architecture](../../decisions/0002-capability-and-permission-architecture.md)
@@ -98,11 +99,11 @@ Each finding retains its **unique, original identifier** (`F-01`–`F-13`). Addi
 
 | ID | Severity | Status | Summary | Decision / Ref |
 | :--- | :---: | :--- | :--- | :--- |
-| **F-01** | **High** | Remediated (Env B; live Env C pending) | `DelegatedCgroupBackend::discover_delegated_root()` refuses `None`, non-empty `cgroup.procs`, root, relative, symlinked, non-`cgroup2fs`, wrong-UID, or world-writable roots; `prepare_subtree()` never creates `supervisor/` or migrates foreign PIDs; `CgroupManager` never falls back to `discover_delegated_root(None)`. | Decision 1 (`OQ-01` resolved) |
-| **F-02** | **Medium** | Remediated (Env B; strict Env C pending) | Stage 1 ([seccomp.rs](../../../crates/aurora-worker-launcher/src/seccomp.rs)) and Stage 2 ([aurora_seal.c](../../../worker/aurora_seal.c)) converted to measured **default-deny allowlists** (`SECCOMP_RET_KILL_PROCESS` default, x86_64 only), preserving `SEC-REQ-05` & `ADR-004`. `execve`/`execveat`/`prlimit64` removed from Stage 2; `prlimit64` restricted to read-only self-query in Stage 1. All 23 `ADV-C1` probes killed with `SIGSYS`. | Decision 2 (`OQ-02` resolved) |
+| **F-01** | **High** | Remediated (Env B; prior `ADV-E1` preserved) | `DelegatedCgroupBackend::discover_delegated_root()` refuses `None`, non-empty `cgroup.procs`, root, relative, symlinked, non-`cgroup2fs`, wrong-UID, or world-writable roots; `prepare_subtree()` never creates `supervisor/` or migrates foreign PIDs; `CgroupManager` never falls back to `discover_delegated_root(None)`. | Decision 1 (`OQ-01` resolved) |
+| **F-02** | **Medium** | Remediated (Env B; Env C cgroup/lifecycle PASS) | Stage 1 ([seccomp.rs](../../../crates/aurora-worker-launcher/src/seccomp.rs)) and Stage 2 ([aurora_seal.c](../../../worker/aurora_seal.c)) converted to measured **default-deny allowlists** (`SECCOMP_RET_KILL_PROCESS` default, x86_64 only), preserving `SEC-REQ-05` & `ADR-004`. `execve`/`execveat`/`prlimit64` removed from Stage 2; `prlimit64` restricted to read-only self-query in Stage 1. All 23 `ADV-C1` probes killed with `SIGSYS` (Env B container/non-destructive). | Decision 2 (`OQ-02` resolved) |
 | **F-03** | **Medium** | Remediated (Env B) | `run_turn_flow()` ([supervisor.rs](../../../crates/aurora-ai/src/supervisor.rs)) now uses nonblocking IPC, distinct absolute monotonic `turn_timeout` (default 15 s), per-I/O `socket_timeout`, `read_bounded_line_buffered()` pre-poll drain, deadline-bounded `send_all_ipc_until()`, and `signalfd`/`pidfd` multiplexing. Slowloris stopped at 1.73 s (`turn_timeout=1.5s`); pipelined frame dropped from 2.03 s to 525 µs. | Decision 3 (`OQ-03` resolved) |
-| **F-04** | **Medium** | Harness Ready (Env C execution pending) | Added [m10d_cloudlab_run.sh](../../../scripts/m10d_cloudlab_run.sh) enforcing separate `systemd-run --user --scope -p OOMPolicy=continue` for runner & watchdog, explicit empty delegated root outside both, `/proc/<PID>/cgroup` proof, persistent logs outside `/tmp`, and leaf-only cleanup trap. Preflight refusal verified; destructive live execution deferred to CloudLab Env C. | Decision 4 (`OQ-04` resolved) |
-| **F-05** | **Medium** | Remediated (Env B; strict Env C pending) | `CgroupLimits::tmpfs_scratch_bytes` validated (1–128 MiB, page-aligned, `<= memory_max`, default 128 MiB), passed via `--tmpfs-scratch-bytes`, mounted on `/tmp`, and verified via `statvfs` (`f_blocks * f_frsize == requested`). Verified 128 MiB default & 32 MiB override inside mounted sandbox. | Decision 5 (`OQ-05` resolved) |
+| **F-04** | **Medium** | Complete (Env C PASS 2026-12-22) | [m10d_cloudlab_run.sh](../../../scripts/m10d_cloudlab_run.sh) and [m10d_cloudlab_batch.sh](../../../scripts/m10d_cloudlab_batch.sh) enforced separate `systemd-run --user --scope -p OOMPolicy=continue` scopes, explicit empty delegated root outside both, `/proc/<PID>/cgroup` proof, persistent logs outside `/tmp`, and leaf-only cleanup. Verified in CloudLab batch `batch-20261222T144110Z-12827` (6/6 PASS, 6/6 `CLEAN`). | Decision 4 (`OQ-04` resolved) |
+| **F-05** | **Medium** | Remediated (Env B; prior `ADV-E3` preserved) | `CgroupLimits::tmpfs_scratch_bytes` validated (1–128 MiB, page-aligned, `<= memory_max`, default 128 MiB), passed via `--tmpfs-scratch-bytes`, mounted on `/tmp`, and verified via `statvfs` (`f_blocks * f_frsize == requested`). Verified 128 MiB default & 32 MiB override inside mounted sandbox (Env B); prior live `ADV-E3` evidence preserved without rerun. | Decision 5 (`OQ-05` resolved) |
 | **F-06** | **Low** | Remediated (Env B) | Added `sanitize_terminal_output()` at the CLI presentation boundary ([main.rs](../../../crates/aurora-ai/src/main.rs)), preserving `\n`/`\t` and escaping `\r`, ESC, BEL, DEL, C0/C1, and bidi controls without altering IPC payloads. | Section 7.1 |
 | **F-07** | **Low** | Remediated (Env B) | Launcher rejects conflicting/duplicate `--strict`/`--permissive` and flag-like values; `aurora-ai` CLI rejects unknown flags (even with `--help`), missing/empty/flag-like values, and non-integer `--duration`. | Section 7.2 |
 | **F-08** | **Low** | Remediated (Env B) | Fixed `read_daemon_message()` ([ipc.rs](../../../crates/aurora-ai/src/ipc.rs)) `.strip_suffix(b"\r").unwrap_or(without_nl)` with unit tests for LF, CRLF, whitespace, oversized, and EOF. | Section 7.2 |
@@ -401,7 +402,7 @@ M10d is complete and eligible for acceptance only when **all** criteria are met 
 
 * **x86_64-Only Scope (`F-12`):** `worker/aurora_seal.c` fails compilation on non-x86_64; Seccomp filters hardcode `AUDIT_ARCH_X86_64`. ARM64 (`AUDIT_ARCH_AARCH64`) is tracked as future platform work.
 * **Landlock ABI v4 Baseline:** Linux 6.8 hosts lack ABI v5 (`IOCTL_DEV`), ABI v6 (`scoped` abstract Unix socket + signal), and ABI v8 (`LANDLOCK_RESTRICT_SELF_TSYNC`). Mitigation relies on single-threaded launcher setup, `CLONE_NEWNET`, `CLONE_NEWPID`, and Seccomp filtering.
-* **Host-Side Bind-Mount Mutability (`F-10`):** Read-only bind mounts do not freeze the underlying host inode against host-side writes (see Decision 8).
+* **Bundle Mutability (`F-10` — Updated Post-Env B):** Environment B replaced the host bind-mount of `<app_dir>/worker` with a **private 24 MiB read-only `tmpfs`** populated via `pread` from pinned host `file_fds[0..5]` with streaming pure-Rust FIPS 180-4 SHA-256 verification and `verify_private_worker_bundle()` ([rootfs.rs](../../../crates/aurora-worker-launcher/src/rootfs.rs#L1915-L1966)), eliminating post-mount host-side inode mutation. Only concurrent mutation by `uid == 0` (or the explicitly trusted dev-bundle owner) *prior to/during* initial host FD capture remains residual.
 * **Kernel Zero-Days & Microarchitectural Side-Channels:** Outside userspace sandbox guarantees; mitigated via shrinking syscall surface (`F-02`) and kernel KPTI/mitigations.
 * **Confused-Deputy Within Caller Scope:** Untrusted data processed by the worker can still influence which *already-granted* capabilities it proposes for that caller (bounded to 20 proposals/turn and deterministic policy gating).
 * **Deterministic Worker Stub:** Real neural runtimes (PyTorch, llama.cpp, OpenBLAS) introduced in future milestones will require re-profiling Seccomp allowlists, `memory.max`, `pids.max`, and `turn_timeout`.
@@ -424,13 +425,10 @@ All eight planning questions (`OQ-01`–`OQ-08`) are **resolved**. These technic
 
 ## 16. Implementation Authorization Boundary & Environment C Prerequisites
 
-* **Environment A (Non-Destructive Adversarial Verification):** **Complete (2026-12-21).**
-* **Environment B (Coordinated Security Remediation):** **Complete (2026-12-21).** Non-destructive regressions verified; zero commits/pushes, zero `SEC-REQ-05`/`ADR-004` changes, zero new dependencies, zero destructive Environment C tests executed.
-* **Environment C (Dedicated CloudLab VM Strict Live Verification):** **NOT yet executed / awaiting dedicated VM.** Required host prerequisites:
-  1. Linux x86_64 host with `systemd --user >= 253` (or `>= 254` with `DelegateSubgroup=` evaluation on service units), unified cgroup v2 (`cgroup2fs`), and delegated `cpu memory pids` controllers.
-  2. Explicitly provisioned, empty delegated root outside both the runner and watchdog scopes.
-  3. Invoke destructive tests (`ADV-E1`–`ADV-E4` and the 2 `#[ignore]` Gate 4c live tests) strictly via [scripts/m10d_cloudlab_run.sh](../../../scripts/m10d_cloudlab_run.sh) with persistent logs stored outside `/tmp` and outside the delegated worker subtree.
-* **Environment D (Final Security Audit Report & M10d Acceptance):** **NOT started.** Do not claim strict-mode verification or M10d acceptance until Environment C completes.
+* **Environment A (Non-Destructive Adversarial Verification — Container / Mock & Permissive Probes):** **Complete (2026-12-21).** Results in this environment are non-destructive container/permissive evidence only and are distinct from CloudLab strict live verification.
+* **Environment B (Coordinated Security Remediation — Container / Non-Destructive Regression):** **Complete (2026-12-21).** Remediated `F-01`–`F-11` and Decision 6 with non-destructive container/mock verification; zero `SEC-REQ-05`/`ADR-004` changes, zero new dependencies.
+* **Environment C (Dedicated CloudLab VM Strict Live Verification):** **Complete (2026-12-22).** Live batch `batch-20261222T144110Z-12827` passed **6/6** tests with **0** failures, **6/6 `CLEAN`** cleanup outcomes, and **0** automatic retries on `hp098.utah.cloudlab.us` (see Section 18 below). Prior successful `ADV-E1` and `ADV-E3` evidence is preserved without rerunning either test.
+* **Environment D (Final Security Audit Report & M10d Acceptance):** **Audit Report Drafted (2026-12-22) — Pending Final Sign-Off.** Consolidated report is at [docs/audit-m10d.md](../../audit-m10d.md). Formal M10d acceptance remains **open** until Section 13 Criterion 9 (disposition/commit of the 3 uncommitted test/harness files on `m10d-cloudlab-verification` plus recorded `clippy`, `rustfmt --check`, `make -C worker test`, and `git diff --check` on the final committed revision) and maintainer review of Criterion 3/6 artifact caveats are completed. This record makes **no** claim of independent third-party security certification or reproducible-build attestation.
 
 ---
 
@@ -513,3 +511,73 @@ Per invocation, retain `$HOME/aurora-m10d-logs/<timestamp>/`:
 - **F-01 admission check vs. exclusive ownership:** `cgroup.events populated 0` is a point-in-time state observation, **not** a kernel lock preventing external writes into the subtree. Exclusive backend ownership of `$AURORA_M10D_DELEGATED_ROOT` remains mandatory.
 - **ADV-E4 exact `WTERMSIG`:** `WorkerSupervisor::handle_active_turn_failure()` itself exposes only `exit_code: Option<i32>` (`status.code()`), which distinguishes normal `exit(137)` (`Some(137)`) from signal termination (`None`). Exact `WTERMSIG` (`SIGSYS = 31`, `SIGKILL = 9`) is independently verified by the companion direct-launcher test `adv_e4_direct_launcher_wtermsig_verification` using `ExitStatusExt::signal()` without modifying `supervisor.rs`.
 - **Legacy M10c inner watchdog:** `m10c_end_to_end_sandbox_tests.rs` retains its inner `setsid()` `DetachedExternalWatchdog`; rely on `scripts/m10d_cloudlab_run.sh` for true cgroup-separated watchdog isolation.
+
+---
+
+## 18. Environment C Live CloudLab Acceptance Record (22 December 2026)
+
+* **Status:** **Environment C Live Verification COMPLETE (PASS)** — **Environment D (Final Security Audit Report & M10d Acceptance) Remaining**
+* **Date:** December 22, 2026 (`2026-12-22`)
+* **Evidence Classification:** **Actual CloudLab VM strict live verification evidence** (distinct from Environment A/B container, mock, and permissive non-destructive test runs).
+* **Qualification:** This record does **not** claim independent third-party or production security certification, and does **not** claim reproducible-build attestation.
+
+### 18.1 CloudLab Host & Revision Context
+
+| Field | Verified Value |
+| :--- | :--- |
+| **Host** | `hp098.utah.cloudlab.us` |
+| **OS** | Ubuntu 24.04.5 LTS |
+| **Kernel** | `Linux 6.8.0-149-generic` |
+| **systemd** | `255.4` |
+| **Branch** | `m10d-cloudlab-verification` |
+| **Git HEAD** | `4ed786cf1c2e49ef871bea7c23850f3973d7f8d7` |
+
+### 18.2 Pre-Batch Build & Non-Destructive Checks (CloudLab Host)
+
+* **Worker native build:** passed.
+* **Worker Python tests:** **52 passed**.
+* **Cargo workspace test build:** passed.
+* **Cargo integration test compilation:** passed.
+
+### 18.3 Environment C Live Batch Results
+
+* **Batch ID:** `batch-20261222T144110Z-12827`
+* **Overall Result:** **PASS** (**6 passed, 0 failed**)
+* **Cleanup Outcomes:** All 6 tests reported **`CLEAN`** (no harness-forced resource cleanup required).
+* **Automatic Retries:** **None** (`0`).
+* **Final Evidence Directory:** `/users/ai_os/aurora-m10d-logs/env-c-batch-20261222T144110Z/`
+* **Final Diagnostics:** `/users/ai_os/aurora-m10d-logs/env-c-batch-20261222T144110Z/final-diagnostics.txt`
+
+| # | Test Name | Backend | Exit Code | Result | Cleanup |
+| :---: | :--- | :---: | :---: | :---: | :---: |
+| 1 | `adv_e4_direct_launcher_wtermsig_verification` | `delegated` | `0` | **PASS** | `CLEAN` |
+| 2 | `adv_e4_live_five_cycle_abnormal_teardown_and_cleanup` | `delegated` | `0` | **PASS** | `CLEAN` |
+| 3 | `test_gate4c_host_live_delegated_strict_production_containment_and_stress` | `delegated` | `0` | **PASS** | `CLEAN` |
+| 4 | `test_host_live_delegated_subtree_containment_and_cleanup` | `delegated` | `0` | **PASS** | `CLEAN` |
+| 5 | `test_gate4c_host_live_systemd_strict_production_containment_and_stress` | `systemd` | `0` | **PASS** | `CLEAN` |
+| 6 | `test_host_live_systemd_strict_scope_and_limits_enforcement` | `systemd` | `0` | **PASS** | `CLEAN` |
+
+*(Backend classification matches the ordered test matrix in [scripts/m10d_cloudlab_batch.sh](../../../scripts/m10d_cloudlab_batch.sh): tests 1–4 `delegated`, tests 5–6 `systemd`. Prior M10c Gate 4c and Phase 3 CloudLab acceptance records in [m10c-plan.md](m10c-plan.md) remain preserved unchanged.)*
+
+### 18.4 Preserved Prior Live Evidence (`ADV-E1` & `ADV-E3`)
+
+* Previous successful **`ADV-E1`** (`adv_e1_live_populated_root_refused_without_migration`) and **`ADV-E3`** (`adv_e3_phase_b_live_tmpfs_scratch_quota_enospc`) live verification evidence is preserved without rerunning either test in batch `batch-20261222T144110Z-12827`.
+
+### 18.5 Final Post-Batch Host State
+
+Verified in `/users/ai_os/aurora-m10d-logs/env-c-batch-20261222T144110Z/final-diagnostics.txt`:
+
+* Delegated root `cgroup.procs` empty.
+* `cgroup.events` reports `populated=0`, `frozen=0`.
+* `cpu`, `memory`, and `pids` controllers available and enabled.
+* No descendant cgroups.
+* No external sentinel remaining.
+* No active Aurora runner, watchdog, or worker scopes.
+* No lock owner or quarantine marker.
+
+### 18.6 Remaining M10d Acceptance Items
+
+Environment C live verification is complete and the Environment D audit report has been drafted at [docs/audit-m10d.md](../../audit-m10d.md). **M10d is not yet formally accepted** until the remaining sign-off items are closed:
+
+1. **Criterion 9 — Final revision hygiene & static/style checks:** Decide disposition of the three preserved uncommitted files on `m10d-cloudlab-verification` (`crates/aurora-ai/tests/m10d_env_c_live_cgroup_tests.rs`, `scripts/m10d_cloudlab_run.sh`, `scripts/m10d_cloudlab_batch.sh`) and record `cargo clippy --workspace --all-targets --all-features -- -D warnings`, modified-file `rustfmt --check`, `make -C worker test`, and `git diff --check` against the final committed revision.
+2. **Criterion 10 — Maintainer sign-off on [docs/audit-m10d.md](../../audit-m10d.md):** Confirm acceptance of the Environment D report, including the explicit **Criterion 3/6 artifact caveat** (raw `syscall_inventory.json`, raw Env A/B logs, and exact prior `ADV-E1`/`ADV-E3` batch IDs/log paths are not stored in the repository; non-cgroup probes `ADV-A1`–`ADV-D1` and `ADV-F1`–`ADV-H1` remain classified as Env A/B container/permissive/non-destructive evidence rather than CloudLab strict live runs).
