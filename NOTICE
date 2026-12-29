@@ -1,0 +1,42 @@
+Aurora OS
+Copyright 2026 Naman Nikhil Verma
+
+An independent AI-native Linux desktop operating-system project.
+
+Official project website:
+  https://auroraos-website.pages.dev
+
+Official source repository:
+  https://github.com/auroraossoftware/auroraos
+
+Licensing
+---------
+Aurora OS is distributed under the Apache License, Version 2.0
+(SPDX-License-Identifier: Apache-2.0).
+
+A complete copy of the license is included in the root LICENSE file
+and is also available from the Apache Software Foundation at:
+  https://www.apache.org/licenses/LICENSE-2.0
+
+Third-party components and external dependencies are not claimed as
+original Aurora OS work and remain subject to their respective
+copyright notices and licenses.
+
+Project Identity and Affiliation
+--------------------------------
+References to "Aurora OS" in this notice identify the original
+upstream project listed above.
+
+In accordance with Section 6 of the Apache License, Version 2.0, the
+license does not grant permission to use the trade names, trademarks,
+service marks, logos, or branding of the Licensor, except as required
+for reasonable and customary use in describing the origin of the Work
+and reproducing the content of this NOTICE file.
+
+Use, modification, or redistribution of Aurora OS source code does not
+imply official affiliation with, sponsorship by, or endorsement by the
+original Aurora OS project.
+
+This NOTICE file is provided for informational and attribution
+purposes in accordance with Section 4(d) of the Apache License,
+Version 2.0, and does not modify the terms of the License.

@@ -314,9 +314,12 @@ Potential future capabilities (not current commitments) include system-wide AI a
 
 ---
 
-## License
+## License and Attribution
 
-Aurora OS is intended to be open-source. A dedicated `LICENSE` file has not yet been added to the repository; the final licensing structure will be documented there and may distinguish between original Aurora code and third-party components with their respective licenses.
+Aurora OS is licensed under the Apache License, Version 2.0 (`Apache-2.0`). See [LICENSE](LICENSE) for the complete license text and [NOTICE](NOTICE) for project attribution, trademark, and upstream identity notices. Third-party dependencies remain subject to their respective licenses.
+
+* **Official Website:** [https://auroraos-website.pages.dev](https://auroraos-website.pages.dev)
+* **Official Source Repository:** [https://github.com/auroraossoftware/auroraos](https://github.com/auroraossoftware/auroraos)
 
 ---
 
